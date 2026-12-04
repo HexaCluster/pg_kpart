@@ -74,6 +74,7 @@ The `CREATE EXTENSION` step is optional and may be used just to register the ext
 | `pg_kpart.message_level` | `error` | `error`, `warning`, `notice`, `log`, … Use `warning` to audit before enforcing. |
 | `pg_kpart.check_mode` | `executor` | `executor`: check at executor startup, after initial partition pruning, at each execution. `planner`: check when the query is planned (behavior of version 2.0). |
 | `pg_kpart.min_partitions` | `2` | Only check tables with at least this many leaf partitions. |
+| `pg_kpart.max_scan_ratio` | `1` | Report a query that scans at least this fraction (`0` to `1`) of the leaf partitions of a table, not only all of them. `1` = only full scans. See [Reporting scans of most partitions](#reporting-scans-of-most-partitions). |
 | `pg_kpart.check_superuser` | `off` | When `off`, superusers bypass the check. |
 | `pg_kpart.blacklisted` | _(empty)_ | Comma-separated partitioned tables the check applies to, **and their sub-partitions**. When set, only these tables are checked and `pg_kpart.whitelisted` is ignored. Empty = all partitioned tables. |
 | `pg_kpart.whitelisted` | _(empty)_ | Comma-separated partitioned tables exempt from the check, **and their sub-partitions**. Ignored when `pg_kpart.blacklisted` is set. |
@@ -136,6 +137,32 @@ EXCEPTION WHEN SQLSTATE 'FS001' THEN
   RAISE NOTICE 'caught a full-partition-scan attempt';
 END $$;
 ```
+
+## Reporting scans of most partitions
+
+By default only a scan of *all* the leaf partitions is reported, so a
+predicate that excludes a single partition out of hundreds is accepted.
+`pg_kpart.max_scan_ratio` lowers the bar: a query that scans at least this
+fraction of the leaf partitions is reported too.
+
+```sql
+SET pg_kpart.max_scan_ratio = 0.8;
+-- 200 partitions
+SELECT * FROM measurement WHERE logdate >= '2010-01-01';  -- 190 scanned: ERROR
+SELECT * FROM measurement WHERE logdate >= '2025-01-01';  --  12 scanned: OK
+```
+
+```
+ERROR:  query on partitioned table "measurement" would scan 190 of its 200 partitions
+DETAIL:  The query scans at least the fraction 0.8 of the partitions set by pg_kpart.max_scan_ratio.
+HINT:  Restrict the partition key RANGE (logdate) further, or set pg_kpart.enabled = off to bypass this check.
+```
+
+The ratio is compared to the partitions remaining after pruning, at
+executor startup (or at planning with `pg_kpart.check_mode = planner`); a
+scan of a single partition is never reported, and `pg_kpart.min_partitions`
+still applies. As for a full scan, a table whose partitions are subject to
+pruning during execution is not reported.
 
 ## Forbidding partition creation at given hours
 

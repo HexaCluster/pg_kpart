@@ -236,6 +236,52 @@ SELECT count(*) FROM m_2025;
 DROP TABLE kx;
 
 -- ========================================================================
+-- pg_kpart.max_scan_ratio: report scans of most, not only all, partitions
+-- ========================================================================
+\echo 'X1: default ratio'
+SHOW pg_kpart.max_scan_ratio;
+
+\echo 'X2: invalid values are rejected'
+SET pg_kpart.max_scan_ratio = 1.5;
+SET pg_kpart.max_scan_ratio = -0.1;
+
+SET pg_kpart.max_scan_ratio = 0.75;
+\echo 'X3: ratio 0.75, 3 of 4 leaves scanned -> EXPECT ERROR'
+SELECT count(*) FROM measurement WHERE logdate >= DATE '2025-01-01';
+\echo 'X4: ratio 0.75, 2 of 4 leaves scanned -> EXPECT OK'
+SELECT count(*) FROM measurement WHERE logdate >= DATE '2025-07-01';
+\echo 'X5: ratio 0.75, full scan             -> EXPECT ERROR (all partitions)'
+SELECT count(*) FROM measurement;
+
+SET pg_kpart.max_scan_ratio = 0.5;
+\echo 'X6: ratio 0.5, 2 of 4 leaves scanned  -> EXPECT ERROR'
+SELECT count(*) FROM measurement WHERE logdate >= DATE '2025-07-01';
+
+SET pg_kpart.max_scan_ratio = 0;
+\echo 'X7: ratio 0, 1 leaf scanned           -> EXPECT OK (never for one partition)'
+SELECT count(*) FROM measurement WHERE logdate = DATE '2024-03-01';
+
+\echo 'X8: ratio 0.28, 7 of 25 leaves scanned -> EXPECT ERROR (no rounding miss)'
+CREATE TABLE r25 (k int) PARTITION BY RANGE (k);
+SELECT format('CREATE TABLE r25_%s PARTITION OF r25 FOR VALUES FROM (%s) TO (%s)',
+              i, i * 10, (i + 1) * 10)
+  FROM generate_series(0, 24) i \gexec
+SET pg_kpart.max_scan_ratio = 0.28;
+SELECT count(*) FROM r25 WHERE k >= 180;
+\echo 'X9: ratio 0.28, 6 of 25 leaves scanned -> EXPECT OK'
+SELECT count(*) FROM r25 WHERE k >= 190;
+DROP TABLE r25;
+
+\echo 'X10: run-time pruning during execution is still accepted -> EXPECT OK'
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SELECT count(*) FROM (VALUES (DATE '2024-03-01'), (DATE '2024-04-01')) v(d)
+  JOIN measurement m ON m.logdate = v.d;
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET pg_kpart.max_scan_ratio;
+
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

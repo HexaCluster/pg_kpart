@@ -138,6 +138,7 @@ static bool pg_kpart_enabled = true;
 static bool pg_kpart_check_superuser = false;
 static bool pg_kpart_nouser_change = false;
 static int  pg_kpart_min_partitions = 2;
+static double pg_kpart_max_scan_ratio = 1.0;
 static int  pg_kpart_message_level = ERROR;
 static char *pg_kpart_blacklist = NULL;
 static char *pg_kpart_whitelist = NULL;
@@ -507,8 +508,24 @@ kpart_init_context(KPartContext *cxt, PlannedStmt *pstmt)
 }
 
 /*
+ * Is the number of scanned leaf partitions high enough to be reported?
+ * It is when all the partitions are scanned, or when they are at least the
+ * fraction pg_kpart.max_scan_ratio of the total. The small tolerance keeps
+ * e.g. 7 of 25 partitions at 0.28 from being missed because 0.28 * 25 is
+ * slightly above 7 in floating point.
+ */
+static bool
+scan_ratio_reached(int scanned, int total)
+{
+	if (scanned >= total)
+		return true;
+	return ((double) scanned >= pg_kpart_max_scan_ratio * (double) total - 1e-9);
+}
+
+/*
  * Report every referenced partitioned table whose leaf partitions are all
- * scanned, without run-time pruning.
+ * scanned, or at least the fraction pg_kpart.max_scan_ratio of them, without
+ * run-time pruning.
  */
 static void
 kpart_report(KPartContext *cxt)
@@ -539,19 +556,30 @@ kpart_report(KPartContext *cxt)
 
 		total = count_leaf_partitions(root);
 
-		if (total >= pg_kpart_min_partitions && scanned >= total)
+		if (total >= pg_kpart_min_partitions &&
+			scan_ratio_reached(scanned, total))
 		{
 			/* e.g. "RANGE (logdate)", to tell which columns to restrict */
 			char	   *keydef = TextDatumGetCString(DirectFunctionCall1(pg_get_partkeydef,
 																	 ObjectIdGetDatum(root)));
 
-			ereport(pg_kpart_message_level,
-					(errcode(ERRCODE_PG_KPART_VIOLATION),
-					 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
-							get_rel_name(root), total),
-					 errdetail("No partition pruning is possible because the query does not restrict the partition key."),
-					 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
-							 keydef)));
+			if (scanned >= total)
+				ereport(pg_kpart_message_level,
+						(errcode(ERRCODE_PG_KPART_VIOLATION),
+						 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
+								get_rel_name(root), total),
+						 errdetail("No partition pruning is possible because the query does not restrict the partition key."),
+						 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
+								 keydef)));
+			else
+				ereport(pg_kpart_message_level,
+						(errcode(ERRCODE_PG_KPART_VIOLATION),
+						 errmsg("query on partitioned table \"%s\" would scan %d of its %d partitions",
+								get_rel_name(root), scanned, total),
+						 errdetail("The query scans at least the fraction %g of the partitions set by pg_kpart.max_scan_ratio.",
+								   pg_kpart_max_scan_ratio),
+						 errhint("Restrict the partition key %s further, or set pg_kpart.enabled = off to bypass this check.",
+								 keydef)));
 		}
 	}
 }
@@ -1157,6 +1185,18 @@ _PG_init(void)
 							context,
 							0,
 							NULL, NULL, NULL);
+
+	DefineCustomRealVariable("pg_kpart.max_scan_ratio",
+							 "Fraction of the leaf partitions from which a scan is reported.",
+							 "A query scanning at least this fraction of the leaf "
+							 "partitions of a partitioned table is reported, as if "
+							 "it scanned all of them. 1 means that only full scans "
+							 "are reported.",
+							 &pg_kpart_max_scan_ratio,
+							 1.0, 0.0, 1.0,
+							 context,
+							 0,
+							 NULL, NULL, NULL);
 
 	DefineCustomEnumVariable("pg_kpart.message_level",
 							 "Message level emitted when a full partition scan is detected.",

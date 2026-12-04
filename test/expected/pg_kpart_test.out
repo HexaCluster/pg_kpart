@@ -379,6 +379,119 @@ DETAIL:  No partition pruning is possible because the query does not restrict th
 HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 DROP TABLE kx;
 -- ========================================================================
+-- pg_kpart.max_scan_ratio: report scans of most, not only all, partitions
+-- ========================================================================
+\echo 'X1: default ratio'
+X1: default ratio
+SHOW pg_kpart.max_scan_ratio;
+ pg_kpart.max_scan_ratio 
+-------------------------
+ 1
+(1 row)
+
+\echo 'X2: invalid values are rejected'
+X2: invalid values are rejected
+SET pg_kpart.max_scan_ratio = 1.5;
+ERROR:  1.5 is outside the valid range for parameter "pg_kpart.max_scan_ratio" (0 .. 1)
+SET pg_kpart.max_scan_ratio = -0.1;
+ERROR:  -0.1 is outside the valid range for parameter "pg_kpart.max_scan_ratio" (0 .. 1)
+SET pg_kpart.max_scan_ratio = 0.75;
+\echo 'X3: ratio 0.75, 3 of 4 leaves scanned -> EXPECT ERROR'
+X3: ratio 0.75, 3 of 4 leaves scanned -> EXPECT ERROR
+SELECT count(*) FROM measurement WHERE logdate >= DATE '2025-01-01';
+ERROR:  query on partitioned table "measurement" would scan 3 of its 4 partitions
+DETAIL:  The query scans at least the fraction 0.75 of the partitions set by pg_kpart.max_scan_ratio.
+HINT:  Restrict the partition key RANGE (logdate) further, or set pg_kpart.enabled = off to bypass this check.
+\echo 'X4: ratio 0.75, 2 of 4 leaves scanned -> EXPECT OK'
+X4: ratio 0.75, 2 of 4 leaves scanned -> EXPECT OK
+SELECT count(*) FROM measurement WHERE logdate >= DATE '2025-07-01';
+ count 
+-------
+     0
+(1 row)
+
+\echo 'X5: ratio 0.75, full scan             -> EXPECT ERROR (all partitions)'
+X5: ratio 0.75, full scan             -> EXPECT ERROR (all partitions)
+SELECT count(*) FROM measurement;
+ERROR:  query on partitioned table "measurement" would scan all 4 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
+SET pg_kpart.max_scan_ratio = 0.5;
+\echo 'X6: ratio 0.5, 2 of 4 leaves scanned  -> EXPECT ERROR'
+X6: ratio 0.5, 2 of 4 leaves scanned  -> EXPECT ERROR
+SELECT count(*) FROM measurement WHERE logdate >= DATE '2025-07-01';
+ERROR:  query on partitioned table "measurement" would scan 2 of its 4 partitions
+DETAIL:  The query scans at least the fraction 0.5 of the partitions set by pg_kpart.max_scan_ratio.
+HINT:  Restrict the partition key RANGE (logdate) further, or set pg_kpart.enabled = off to bypass this check.
+SET pg_kpart.max_scan_ratio = 0;
+\echo 'X7: ratio 0, 1 leaf scanned           -> EXPECT OK (never for one partition)'
+X7: ratio 0, 1 leaf scanned           -> EXPECT OK (never for one partition)
+SELECT count(*) FROM measurement WHERE logdate = DATE '2024-03-01';
+ count 
+-------
+     0
+(1 row)
+
+\echo 'X8: ratio 0.28, 7 of 25 leaves scanned -> EXPECT ERROR (no rounding miss)'
+X8: ratio 0.28, 7 of 25 leaves scanned -> EXPECT ERROR (no rounding miss)
+CREATE TABLE r25 (k int) PARTITION BY RANGE (k);
+SELECT format('CREATE TABLE r25_%s PARTITION OF r25 FOR VALUES FROM (%s) TO (%s)',
+              i, i * 10, (i + 1) * 10)
+  FROM generate_series(0, 24) i \gexec
+CREATE TABLE r25_0 PARTITION OF r25 FOR VALUES FROM (0) TO (10)
+CREATE TABLE r25_1 PARTITION OF r25 FOR VALUES FROM (10) TO (20)
+CREATE TABLE r25_2 PARTITION OF r25 FOR VALUES FROM (20) TO (30)
+CREATE TABLE r25_3 PARTITION OF r25 FOR VALUES FROM (30) TO (40)
+CREATE TABLE r25_4 PARTITION OF r25 FOR VALUES FROM (40) TO (50)
+CREATE TABLE r25_5 PARTITION OF r25 FOR VALUES FROM (50) TO (60)
+CREATE TABLE r25_6 PARTITION OF r25 FOR VALUES FROM (60) TO (70)
+CREATE TABLE r25_7 PARTITION OF r25 FOR VALUES FROM (70) TO (80)
+CREATE TABLE r25_8 PARTITION OF r25 FOR VALUES FROM (80) TO (90)
+CREATE TABLE r25_9 PARTITION OF r25 FOR VALUES FROM (90) TO (100)
+CREATE TABLE r25_10 PARTITION OF r25 FOR VALUES FROM (100) TO (110)
+CREATE TABLE r25_11 PARTITION OF r25 FOR VALUES FROM (110) TO (120)
+CREATE TABLE r25_12 PARTITION OF r25 FOR VALUES FROM (120) TO (130)
+CREATE TABLE r25_13 PARTITION OF r25 FOR VALUES FROM (130) TO (140)
+CREATE TABLE r25_14 PARTITION OF r25 FOR VALUES FROM (140) TO (150)
+CREATE TABLE r25_15 PARTITION OF r25 FOR VALUES FROM (150) TO (160)
+CREATE TABLE r25_16 PARTITION OF r25 FOR VALUES FROM (160) TO (170)
+CREATE TABLE r25_17 PARTITION OF r25 FOR VALUES FROM (170) TO (180)
+CREATE TABLE r25_18 PARTITION OF r25 FOR VALUES FROM (180) TO (190)
+CREATE TABLE r25_19 PARTITION OF r25 FOR VALUES FROM (190) TO (200)
+CREATE TABLE r25_20 PARTITION OF r25 FOR VALUES FROM (200) TO (210)
+CREATE TABLE r25_21 PARTITION OF r25 FOR VALUES FROM (210) TO (220)
+CREATE TABLE r25_22 PARTITION OF r25 FOR VALUES FROM (220) TO (230)
+CREATE TABLE r25_23 PARTITION OF r25 FOR VALUES FROM (230) TO (240)
+CREATE TABLE r25_24 PARTITION OF r25 FOR VALUES FROM (240) TO (250)
+SET pg_kpart.max_scan_ratio = 0.28;
+SELECT count(*) FROM r25 WHERE k >= 180;
+ERROR:  query on partitioned table "r25" would scan 7 of its 25 partitions
+DETAIL:  The query scans at least the fraction 0.28 of the partitions set by pg_kpart.max_scan_ratio.
+HINT:  Restrict the partition key RANGE (k) further, or set pg_kpart.enabled = off to bypass this check.
+\echo 'X9: ratio 0.28, 6 of 25 leaves scanned -> EXPECT OK'
+X9: ratio 0.28, 6 of 25 leaves scanned -> EXPECT OK
+SELECT count(*) FROM r25 WHERE k >= 190;
+ count 
+-------
+     0
+(1 row)
+
+DROP TABLE r25;
+\echo 'X10: run-time pruning during execution is still accepted -> EXPECT OK'
+X10: run-time pruning during execution is still accepted -> EXPECT OK
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SELECT count(*) FROM (VALUES (DATE '2024-03-01'), (DATE '2024-04-01')) v(d)
+  JOIN measurement m ON m.logdate = v.d;
+ count 
+-------
+     0
+(1 row)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET pg_kpart.max_scan_ratio;
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'
