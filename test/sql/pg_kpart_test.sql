@@ -433,6 +433,57 @@ RESET ROLE;
 DROP ROLE kp_noaccess;
 
 -- ========================================================================
+-- Exemptions by role (pg_kpart.exempt_roles) and by application_name
+-- (pg_kpart.exempt_applications)
+-- ========================================================================
+\echo 'XR1: defaults'
+SHOW pg_kpart.exempt_roles;
+SHOW pg_kpart.exempt_applications;
+\echo 'XR2: invalid list syntax                        -> EXPECT ERROR'
+SET pg_kpart.exempt_roles = '"kp_batch';
+SET pg_kpart.exempt_applications = '"etl';
+
+CREATE ROLE kp_batch NOLOGIN;
+CREATE ROLE kp_job NOLOGIN IN ROLE kp_batch;
+CREATE ROLE kp_other NOLOGIN;
+GRANT SELECT ON acct TO kp_job, kp_other;
+SET pg_kpart.exempt_roles = 'no_such_role, kp_batch';
+
+\echo 'XR3: member of an exempt role (via kp_batch)    -> EXPECT OK'
+SET ROLE kp_job;
+SELECT count(*) FROM acct;
+RESET ROLE;
+\echo 'XR4: role not exempt                            -> EXPECT ERROR'
+SET ROLE kp_other;
+SELECT count(*) FROM acct;
+RESET ROLE;
+\echo 'XR5: superuser not member of kp_batch           -> EXPECT ERROR'
+SELECT count(*) FROM acct;
+\echo 'XR6: pg_kpart_check() ignores exemptions        -> 1 row'
+SET ROLE kp_job;
+SELECT relation FROM pg_kpart_check('SELECT * FROM acct');
+RESET ROLE;
+RESET pg_kpart.exempt_roles;
+REVOKE SELECT ON acct FROM kp_job, kp_other;
+DROP ROLE kp_job, kp_other, kp_batch;
+
+SET pg_kpart.exempt_applications = 'pgbench, etl*';
+\echo 'XA1: application matching a prefix item         -> EXPECT OK'
+SET application_name = 'etl_nightly';
+SELECT count(*) FROM acct;
+\echo 'XA2: exact item                                 -> EXPECT OK'
+SET application_name = 'pgbench';
+SELECT count(*) FROM acct;
+\echo 'XA3: exact item does not match a longer name    -> EXPECT ERROR'
+SET application_name = 'pgbench2';
+SELECT count(*) FROM acct;
+\echo 'XA4: matching is case-sensitive                 -> EXPECT ERROR'
+SET application_name = 'ETL_nightly';
+SELECT count(*) FROM acct;
+RESET application_name;
+RESET pg_kpart.exempt_applications;
+
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

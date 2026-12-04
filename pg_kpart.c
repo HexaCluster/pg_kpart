@@ -77,6 +77,7 @@
 #include "pgtime.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/elog.h"
 #include "utils/guc.h"
@@ -85,6 +86,7 @@
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
+#include "utils/varlena.h"
 #include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC;
@@ -151,6 +153,8 @@ static int  pg_kpart_explain_message_level = WARNING;
 static char *pg_kpart_blacklist = NULL;
 static char *pg_kpart_whitelist = NULL;
 static char *pg_kpart_deny_creation = NULL;
+static char *pg_kpart_exempt_roles = NULL;
+static char *pg_kpart_exempt_applications = NULL;
 
 /* When the check is done: at planning or at executor start. */
 typedef enum
@@ -903,13 +907,142 @@ check_query_desc(QueryDesc *queryDesc, int elevel)
 	MemoryContextDelete(tmpcxt);
 }
 
+/* ---- exemptions --------------------------------------------------------- */
+
+/* GUC check hook for pg_kpart.exempt_roles: a list of role names. */
+static bool
+check_exempt_roles(char **newval, void **extra, GucSource source)
+{
+	char	   *rawstring;
+	List	   *elemlist;
+	bool		ok;
+
+	if (*newval == NULL || (*newval)[0] == '\0')
+		return true;
+
+	rawstring = pstrdup(*newval);
+	ok = SplitIdentifierString(rawstring, ',', &elemlist);
+	if (!ok)
+		GUC_check_errdetail("List syntax is invalid.");
+	list_free(elemlist);
+	pfree(rawstring);
+	return ok;
+}
+
+/* GUC check hook for pg_kpart.exempt_applications. */
+static bool
+check_exempt_applications(char **newval, void **extra, GucSource source)
+{
+	char	   *rawstring;
+	List	   *elemlist;
+	bool		ok;
+
+	if (*newval == NULL || (*newval)[0] == '\0')
+		return true;
+
+	rawstring = pstrdup(*newval);
+	ok = SplitGUCList(rawstring, ',', &elemlist);
+	if (!ok)
+		GUC_check_errdetail("List syntax is invalid.");
+	list_free(elemlist);
+	pfree(rawstring);
+	return ok;
+}
+
+/*
+ * Is the current user a member, directly or through other roles, of one of
+ * the roles of pg_kpart.exempt_roles? Superuser status does not count as
+ * membership: a superuser is exempt only if it is really a member. Unknown
+ * role names are ignored, the role may be created later.
+ */
+static bool
+current_role_exempt(void)
+{
+	char	   *rawstring;
+	List	   *elemlist;
+	ListCell   *lc;
+	bool		exempt = false;
+	Oid			userid = GetUserId();
+
+	if (pg_kpart_exempt_roles == NULL || pg_kpart_exempt_roles[0] == '\0')
+		return false;
+
+	rawstring = pstrdup(pg_kpart_exempt_roles);
+	if (!SplitIdentifierString(rawstring, ',', &elemlist))
+		elemlist = NIL;			/* cannot happen, checked by the GUC hook */
+
+	foreach(lc, elemlist)
+	{
+		Oid			roleid = get_role_oid((char *) lfirst(lc), true);
+
+		if (OidIsValid(roleid) && is_member_of_role_nosuper(userid, roleid))
+		{
+			exempt = true;
+			break;
+		}
+	}
+
+	list_free(elemlist);
+	pfree(rawstring);
+	return exempt;
+}
+
+/*
+ * Does application_name match one of pg_kpart.exempt_applications? An item
+ * ending with '*' matches the names starting with what precedes it;
+ * otherwise the match is exact and case-sensitive.
+ */
+static bool
+current_application_exempt(void)
+{
+	char	   *rawstring;
+	List	   *elemlist;
+	ListCell   *lc;
+	bool		exempt = false;
+
+	if (pg_kpart_exempt_applications == NULL ||
+		pg_kpart_exempt_applications[0] == '\0' ||
+		application_name == NULL)
+		return false;
+
+	rawstring = pstrdup(pg_kpart_exempt_applications);
+	if (!SplitGUCList(rawstring, ',', &elemlist))
+		elemlist = NIL;			/* cannot happen, checked by the GUC hook */
+
+	foreach(lc, elemlist)
+	{
+		const char *item = (const char *) lfirst(lc);
+		size_t		len = strlen(item);
+
+		if (len > 0 && item[len - 1] == '*')
+		{
+			if (strncmp(application_name, item, len - 1) == 0)
+			{
+				exempt = true;
+				break;
+			}
+		}
+		else if (strcmp(application_name, item) == 0)
+		{
+			exempt = true;
+			break;
+		}
+	}
+
+	list_free(elemlist);
+	pfree(rawstring);
+	return exempt;
+}
+
 /* Should the check be applied to the current statement? */
 static bool
 kpart_check_wanted(KPartCheckMode mode)
 {
 	return (pg_kpart_enabled &&
 			pg_kpart_check_mode == mode &&
-			(pg_kpart_check_superuser || !superuser()));
+			(pg_kpart_check_superuser || !superuser()) &&
+			!current_application_exempt() &&
+			!current_role_exempt());
 }
 
 static void
@@ -1636,6 +1769,28 @@ _PG_init(void)
 							   context,
 							   GUC_LIST_INPUT,
 							   NULL, NULL, NULL);
+
+	DefineCustomStringVariable("pg_kpart.exempt_roles",
+							   "Comma-separated roles whose members are exempt from the check.",
+							   "Membership is checked for the current user, directly or "
+							   "through other roles; superuser status alone does not "
+							   "exempt. Unknown roles are ignored.",
+							   &pg_kpart_exempt_roles,
+							   "",
+							   context,
+							   GUC_LIST_INPUT,
+							   check_exempt_roles, NULL, NULL);
+
+	DefineCustomStringVariable("pg_kpart.exempt_applications",
+							   "Comma-separated application_name values exempt from the check.",
+							   "An item ending with * matches the names starting with "
+							   "what precedes it; otherwise the match is exact and "
+							   "case-sensitive.",
+							   &pg_kpart_exempt_applications,
+							   "",
+							   context,
+							   GUC_LIST_INPUT,
+							   check_exempt_applications, NULL, NULL);
 
 	DefineCustomStringVariable("pg_kpart.deny_partition_creation",
 							   "Comma-separated time-of-day windows during which "

@@ -81,6 +81,8 @@ installation is upgraded with `ALTER EXTENSION pg_kpart UPDATE TO '2.1';`.
 | `pg_kpart.max_scan_ratio` | `1` | Report a query that scans at least this fraction (`0` to `1`) of the leaf partitions of a table, not only all of them. `1` = only full scans. See [Reporting scans of most partitions](#reporting-scans-of-most-partitions). |
 | `pg_kpart.check_superuser` | `off` | When `off`, superusers bypass the check. |
 | `pg_kpart.explain_message_level` | `warning` | Level used for an `EXPLAIN` without `ANALYZE`, which does not run the query, when lower than `pg_kpart.message_level`: by default the plan is displayed with a warning. Set to `error` to make `EXPLAIN` fail as the query would. |
+| `pg_kpart.exempt_roles` | _(empty)_ | Comma-separated roles whose members (directly or through other roles) are exempt from the check. Superuser status alone does not exempt. Unknown roles are ignored. See [Exemptions](#exemptions). |
+| `pg_kpart.exempt_applications` | _(empty)_ | Comma-separated `application_name` values exempt from the check. An item ending with `*` is a prefix (`etl*`); otherwise the match is exact. Case-sensitive. |
 | `pg_kpart.blacklisted` | _(empty)_ | Comma-separated partitioned tables the check applies to, **and their sub-partitions**. When set, only these tables are checked and `pg_kpart.whitelisted` is ignored. Empty = all partitioned tables. |
 | `pg_kpart.whitelisted` | _(empty)_ | Comma-separated partitioned tables exempt from the check, **and their sub-partitions**. Ignored when `pg_kpart.blacklisted` is set. |
 | `pg_kpart.nouser_change` | `off` | When `on`, disallow non superuser roles to mofidy the settings of the pg_kpart extension. |
@@ -242,6 +244,29 @@ HINT:  Retry outside of the forbidden time window.
 
 Like the other settings, the GUC is `USERSET` unless `pg_kpart.nouser_change`
 is enabled, in which case only a superuser can change or clear it.
+
+## Exemptions
+
+Some workloads legitimately read whole partitioned tables: nightly batches,
+ETL, reporting. Rather than turning the check off for them with
+`pg_kpart.enabled`, they can be exempted by role or by application name:
+
+```
+pg_kpart.exempt_roles = 'batch, reporting'
+pg_kpart.exempt_applications = 'etl*, pg_dump'
+```
+
+* A role is exempt when the current user is a member of one of the listed
+  roles, directly or through other roles (`SET ROLE` and `SECURITY DEFINER`
+  functions are taken into account, as the current user changes). A
+  superuser is exempt only if it really is a member of one of them.
+* `application_name` is compared to each item: exactly, or as a prefix when
+  the item ends with `*`. The comparison is case-sensitive.
+* Exemptions apply to the full-scan check only, not to
+  `pg_kpart.deny_partition_creation` nor to `pg_kpart_check()`.
+* `application_name` is set by the client: an application exemption is a
+  convenience, not a security control. When `pg_kpart.nouser_change` is on,
+  only superusers can change the two lists.
 
 ## Checking queries without running them
 

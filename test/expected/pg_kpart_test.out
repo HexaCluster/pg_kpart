@@ -875,6 +875,109 @@ CONTEXT:  query checked by pg_kpart_check(): "SELECT * FROM acct"
 RESET ROLE;
 DROP ROLE kp_noaccess;
 -- ========================================================================
+-- Exemptions by role (pg_kpart.exempt_roles) and by application_name
+-- (pg_kpart.exempt_applications)
+-- ========================================================================
+\echo 'XR1: defaults'
+XR1: defaults
+SHOW pg_kpart.exempt_roles;
+ pg_kpart.exempt_roles 
+-----------------------
+ 
+(1 row)
+
+SHOW pg_kpart.exempt_applications;
+ pg_kpart.exempt_applications 
+------------------------------
+ 
+(1 row)
+
+\echo 'XR2: invalid list syntax                        -> EXPECT ERROR'
+XR2: invalid list syntax                        -> EXPECT ERROR
+SET pg_kpart.exempt_roles = '"kp_batch';
+ERROR:  invalid value for parameter "pg_kpart.exempt_roles": ""kp_batch"
+DETAIL:  List syntax is invalid.
+SET pg_kpart.exempt_applications = '"etl';
+ERROR:  invalid value for parameter "pg_kpart.exempt_applications": ""etl"
+DETAIL:  List syntax is invalid.
+CREATE ROLE kp_batch NOLOGIN;
+CREATE ROLE kp_job NOLOGIN IN ROLE kp_batch;
+CREATE ROLE kp_other NOLOGIN;
+GRANT SELECT ON acct TO kp_job, kp_other;
+SET pg_kpart.exempt_roles = 'no_such_role, kp_batch';
+\echo 'XR3: member of an exempt role (via kp_batch)    -> EXPECT OK'
+XR3: member of an exempt role (via kp_batch)    -> EXPECT OK
+SET ROLE kp_job;
+SELECT count(*) FROM acct;
+ count 
+-------
+     0
+(1 row)
+
+RESET ROLE;
+\echo 'XR4: role not exempt                            -> EXPECT ERROR'
+XR4: role not exempt                            -> EXPECT ERROR
+SET ROLE kp_other;
+SELECT count(*) FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+RESET ROLE;
+\echo 'XR5: superuser not member of kp_batch           -> EXPECT ERROR'
+XR5: superuser not member of kp_batch           -> EXPECT ERROR
+SELECT count(*) FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+\echo 'XR6: pg_kpart_check() ignores exemptions        -> 1 row'
+XR6: pg_kpart_check() ignores exemptions        -> 1 row
+SET ROLE kp_job;
+SELECT relation FROM pg_kpart_check('SELECT * FROM acct');
+ relation 
+----------
+ acct
+(1 row)
+
+RESET ROLE;
+RESET pg_kpart.exempt_roles;
+REVOKE SELECT ON acct FROM kp_job, kp_other;
+DROP ROLE kp_job, kp_other, kp_batch;
+SET pg_kpart.exempt_applications = 'pgbench, etl*';
+\echo 'XA1: application matching a prefix item         -> EXPECT OK'
+XA1: application matching a prefix item         -> EXPECT OK
+SET application_name = 'etl_nightly';
+SELECT count(*) FROM acct;
+ count 
+-------
+     0
+(1 row)
+
+\echo 'XA2: exact item                                 -> EXPECT OK'
+XA2: exact item                                 -> EXPECT OK
+SET application_name = 'pgbench';
+SELECT count(*) FROM acct;
+ count 
+-------
+     0
+(1 row)
+
+\echo 'XA3: exact item does not match a longer name    -> EXPECT ERROR'
+XA3: exact item does not match a longer name    -> EXPECT ERROR
+SET application_name = 'pgbench2';
+SELECT count(*) FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+\echo 'XA4: matching is case-sensitive                 -> EXPECT ERROR'
+XA4: matching is case-sensitive                 -> EXPECT ERROR
+SET application_name = 'ETL_nightly';
+SELECT count(*) FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+RESET application_name;
+RESET pg_kpart.exempt_applications;
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'
