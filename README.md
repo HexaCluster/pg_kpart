@@ -117,6 +117,15 @@ SELECT * FROM m_2025 WHERE logdate = '2025-03-01';  -- OK (pruned to 1 sub-parti
 SELECT * FROM m_2025 WHERE logdate >= '2025-01-01' AND logdate < '2026-01-01'; -- ERROR: would scan all N sub-partitions
 ```
 
+The error tells which partition key to restrict, as defined on the table
+(columns and expressions):
+
+```
+ERROR:  query on partitioned table "measurement" would scan all 4 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
+```
+
 Violations use the custom SQLSTATE `FS001`, so applications can trap them:
 
 ```sql

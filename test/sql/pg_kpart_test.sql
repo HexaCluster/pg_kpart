@@ -223,6 +223,19 @@ DEALLOCATE eq;
 DEALLOCATE eall;
 
 -- ========================================================================
+-- The HINT gives the partition key definition
+-- ========================================================================
+CREATE TABLE kx (a int, b int, code text) PARTITION BY RANGE (a, lower(code));
+CREATE TABLE kx_1 PARTITION OF kx FOR VALUES FROM (0, 'a') TO (10, 'a');
+CREATE TABLE kx_2 PARTITION OF kx FOR VALUES FROM (10, 'a') TO (20, 'a');
+
+\echo 'K1: multi-column / expression key in the HINT -> EXPECT ERROR'
+SELECT count(*) FROM kx WHERE b = 1;
+\echo 'K2: sub-partitioned table queried directly, its own key -> EXPECT ERROR'
+SELECT count(*) FROM m_2025;
+DROP TABLE kx;
+
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

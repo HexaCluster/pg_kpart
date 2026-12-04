@@ -540,12 +540,19 @@ kpart_report(KPartContext *cxt)
 		total = count_leaf_partitions(root);
 
 		if (total >= pg_kpart_min_partitions && scanned >= total)
+		{
+			/* e.g. "RANGE (logdate)", to tell which columns to restrict */
+			char	   *keydef = TextDatumGetCString(DirectFunctionCall1(pg_get_partkeydef,
+																	 ObjectIdGetDatum(root)));
+
 			ereport(pg_kpart_message_level,
 					(errcode(ERRCODE_PG_KPART_VIOLATION),
 					 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
 							get_rel_name(root), total),
 					 errdetail("No partition pruning is possible because the query does not restrict the partition key."),
-					 errhint("Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.")));
+					 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
+							 keydef)));
+		}
 	}
 }
 

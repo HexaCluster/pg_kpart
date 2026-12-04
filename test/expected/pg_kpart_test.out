@@ -27,7 +27,7 @@ R1: no predicate on partition key            -> EXPECT ERROR
 SELECT * FROM measurement WHERE city_id = 5;
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo 'R2: equality on partition key (1 partition)   -> EXPECT OK'
 R2: equality on partition key (1 partition)   -> EXPECT OK
 SELECT * FROM measurement WHERE logdate = DATE '2024-03-01';
@@ -48,7 +48,7 @@ R4: full scan, no predicate                   -> EXPECT ERROR
 SELECT count(*) FROM measurement;
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo 'R5: parameterized key, generic plan (runtime) -> EXPECT OK'
 R5: parameterized key, generic plan (runtime) -> EXPECT OK
 SET plan_cache_mode = force_generic_plan;
@@ -68,19 +68,19 @@ R6: sub-partitioned table queried directly    -> EXPECT ERROR (2 parts)
 SELECT * FROM m_2025 WHERE city_id = 7;
 ERROR:  query on partitioned table "m_2025" would scan all 2 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo 'R7: UPDATE without partition key              -> EXPECT ERROR'
 R7: UPDATE without partition key              -> EXPECT ERROR
 UPDATE measurement SET peaktemp = 0 WHERE city_id = 3;
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo 'R8: DELETE without partition key              -> EXPECT ERROR'
 R8: DELETE without partition key              -> EXPECT ERROR
 DELETE FROM measurement WHERE city_id = 3;
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo 'R9: range on key spanning 2 of 4 leaves       -> EXPECT OK'
 R9: range on key spanning 2 of 4 leaves       -> EXPECT OK
 UPDATE measurement SET peaktemp = 0 WHERE logdate >= DATE '2024-06-01'
@@ -120,13 +120,13 @@ H3: filter on non-key column                  -> EXPECT ERROR
 SELECT * FROM evt WHERE payload = 'x';
 ERROR:  query on partitioned table "evt" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key HASH (id), or set pg_kpart.enabled = off to bypass this check.
 \echo 'H4: range on hash key (cannot prune)          -> EXPECT ERROR'
 H4: range on hash key (cannot prune)          -> EXPECT ERROR
 SELECT * FROM evt WHERE id > 100;
 ERROR:  query on partitioned table "evt" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key HASH (id), or set pg_kpart.enabled = off to bypass this check.
 \echo 'H5: parameterized equality, generic plan      -> EXPECT OK (runtime)'
 H5: parameterized equality, generic plan      -> EXPECT OK (runtime)
 SET plan_cache_mode = force_generic_plan;
@@ -160,7 +160,7 @@ L2: no predicate on list key                  -> EXPECT ERROR
 SELECT count(*) FROM acct;
 ERROR:  query on partitioned table "acct" would scan all 3 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
 -- ========================================================================
 -- Partitionwise join / aggregation: the partition scans are not direct
 -- children of the Append but sit below a Join or an Agg node.
@@ -202,7 +202,7 @@ SELECT kpart_plan_matches('SELECT k, count(*) FROM pw1 GROUP BY k',
 SELECT k, count(*) FROM pw1 GROUP BY k;
 ERROR:  query on partitioned table "pw1" would scan all 3 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (k), or set pg_kpart.enabled = off to bypass this check.
 \echo 'PW2: partitionwise aggregate, key restricted   -> EXPECT OK'
 PW2: partitionwise aggregate, key restricted   -> EXPECT OK
 SELECT k, count(*) FROM pw1 WHERE k < 200 GROUP BY k;
@@ -222,7 +222,7 @@ SELECT kpart_plan_matches('SELECT * FROM pw1 JOIN pw2 USING (k)',
 SELECT * FROM pw1 JOIN pw2 USING (k);
 ERROR:  query on partitioned table "pw1" would scan all 3 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (k), or set pg_kpart.enabled = off to bypass this check.
 \echo 'PW4: partitionwise join, key restricted        -> EXPECT OK'
 PW4: partitionwise join, key restricted        -> EXPECT OK
 SELECT * FROM pw1 JOIN pw2 USING (k) WHERE pw1.k < 200 AND pw2.k < 200;
@@ -244,7 +244,7 @@ PW6: self-join, one side not restricted          -> EXPECT ERROR
 SELECT * FROM pw1 a, pw1 b WHERE a.k < 100 AND a.v = b.v;
 ERROR:  query on partitioned table "pw1" would scan all 3 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (k), or set pg_kpart.enabled = off to bypass this check.
 \echo 'PW7: UNION ALL of two pruned scans of the same table -> EXPECT OK'
 PW7: UNION ALL of two pruned scans of the same table -> EXPECT OK
 SELECT k FROM pw1 WHERE k < 100 UNION ALL SELECT k FROM pw1 WHERE k >= 100;
@@ -282,13 +282,13 @@ E3: generic plan, parameter matching every partition -> EXPECT ERROR
 EXECUTE eq(DATE '1900-01-01');
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo 'E4: EXPLAIN of the same generic plan                 -> EXPECT ERROR'
 E4: EXPLAIN of the same generic plan                 -> EXPECT ERROR
 EXPLAIN (COSTS OFF) EXECUTE eq(DATE '1900-01-01');
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo 'E5: cached plan built while the check was disabled   -> EXPECT ERROR'
 E5: cached plan built while the check was disabled   -> EXPECT ERROR
 SET pg_kpart.enabled = off;
@@ -303,7 +303,7 @@ SET pg_kpart.enabled = on;
 EXECUTE eall;
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 SET plan_cache_mode = auto;
 \echo 'E6: run-time pruning during execution (nested loop)   -> EXPECT OK'
 E6: run-time pruning during execution (nested loop)   -> EXPECT OK
@@ -354,11 +354,30 @@ EXECUTE eall;
 SELECT count(*) FROM measurement;
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 SET plan_cache_mode = auto;
 RESET pg_kpart.check_mode;
 DEALLOCATE eq;
 DEALLOCATE eall;
+-- ========================================================================
+-- The HINT gives the partition key definition
+-- ========================================================================
+CREATE TABLE kx (a int, b int, code text) PARTITION BY RANGE (a, lower(code));
+CREATE TABLE kx_1 PARTITION OF kx FOR VALUES FROM (0, 'a') TO (10, 'a');
+CREATE TABLE kx_2 PARTITION OF kx FOR VALUES FROM (10, 'a') TO (20, 'a');
+\echo 'K1: multi-column / expression key in the HINT -> EXPECT ERROR'
+K1: multi-column / expression key in the HINT -> EXPECT ERROR
+SELECT count(*) FROM kx WHERE b = 1;
+ERROR:  query on partitioned table "kx" would scan all 2 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key RANGE (a, lower(code)), or set pg_kpart.enabled = off to bypass this check.
+\echo 'K2: sub-partitioned table queried directly, its own key -> EXPECT ERROR'
+K2: sub-partitioned table queried directly, its own key -> EXPECT ERROR
+SELECT count(*) FROM m_2025;
+ERROR:  query on partitioned table "m_2025" would scan all 2 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
+DROP TABLE kx;
 -- ========================================================================
 -- Modes
 -- ========================================================================
@@ -368,7 +387,7 @@ SET pg_kpart.message_level = warning;
 SELECT count(*) FROM measurement;
 WARNING:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
  count 
 -------
      0
@@ -409,13 +428,13 @@ SET pg_kpart.whitelisted = 'measurement';
 SELECT count(*) FROM measurement;
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo '   m_2025 sub-partition direct  -> EXPECT ERROR (ancestor blacklisted)'
    m_2025 sub-partition direct  -> EXPECT ERROR (ancestor blacklisted)
 SELECT count(*) FROM m_2025;
 ERROR:  query on partitioned table "m_2025" would scan all 2 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
 \echo '   acct2 full scan              -> EXPECT OK (not blacklisted)'
    acct2 full scan              -> EXPECT OK (not blacklisted)
 SELECT count(*) FROM acct2;
@@ -449,7 +468,7 @@ SELECT count(*) FROM m_2025;
 SELECT count(*) FROM acct2;
 ERROR:  query on partitioned table "acct2" would scan all 2 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
 \echo 'S1: schema-qualified name'
 S1: schema-qualified name
 RESET pg_kpart.whitelisted;
@@ -459,7 +478,7 @@ SET pg_kpart.blacklisted = 'public.acct2';
 SELECT count(*) FROM acct2;
 ERROR:  query on partitioned table "acct2" would scan all 2 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
-HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
 \echo '   measurement full scan        -> EXPECT OK'
    measurement full scan        -> EXPECT OK
 SELECT count(*) FROM measurement;
