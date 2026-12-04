@@ -379,6 +379,60 @@ DEALLOCATE exq;
 RESET pg_kpart.check_mode;
 
 -- ========================================================================
+-- pg_kpart_check(query): plan a query without executing it and list the
+-- partitioned tables that would be reported.
+-- ========================================================================
+\echo 'C1: full scan                                   -> 1 row'
+SELECT * FROM pg_kpart_check('SELECT count(*) FROM measurement');
+\echo 'C2: partition key restricted                    -> no row'
+SELECT * FROM pg_kpart_check($$SELECT * FROM measurement WHERE logdate = '2024-03-01'$$);
+\echo 'C3: two tables scanned in full, both returned   -> 2 rows'
+SELECT relation, scanned_partitions, total_partitions, partition_key
+  FROM pg_kpart_check('SELECT * FROM measurement m, acct a WHERE m.city_id = a.balance')
+ ORDER BY relation::text;
+\echo 'C4: parameter on the partition key              -> no row'
+SELECT * FROM pg_kpart_check('SELECT * FROM measurement WHERE logdate = $1');
+\echo 'C5: parameter on another column                 -> 1 row'
+SELECT relation FROM pg_kpart_check('SELECT * FROM measurement WHERE city_id = $1');
+\echo 'C6: DML is checked, never executed              -> 1 row, data kept'
+SET pg_kpart.enabled = off;
+INSERT INTO acct VALUES ('eu', 10), ('na', 20);
+SET pg_kpart.enabled = on;
+SELECT relation, message FROM pg_kpart_check('DELETE FROM acct WHERE balance > 0');
+SELECT relation FROM pg_kpart_check($$UPDATE acct SET balance = 0 WHERE region = 'eu'$$);
+SET pg_kpart.enabled = off;
+SELECT count(*) AS rows_kept FROM acct;
+\echo 'C7: works with pg_kpart.enabled = off           -> 1 row'
+SELECT relation FROM pg_kpart_check('SELECT * FROM acct');
+SET pg_kpart.enabled = on;
+DELETE FROM acct WHERE region IN ('eu', 'na');
+\echo 'C8: check_mode = planner does not raise         -> 1 row'
+SET pg_kpart.check_mode = planner;
+SELECT relation FROM pg_kpart_check('SELECT * FROM acct');
+RESET pg_kpart.check_mode;
+\echo 'C9: settings apply (max_scan_ratio, whitelist) -> 1 row, no row'
+SET pg_kpart.max_scan_ratio = 0.75;
+SELECT relation, scanned_partitions, total_partitions, message
+  FROM pg_kpart_check($$SELECT * FROM measurement WHERE logdate >= '2025-01-01'$$);
+RESET pg_kpart.max_scan_ratio;
+SET pg_kpart.whitelisted = 'acct';
+SELECT relation FROM pg_kpart_check('SELECT * FROM acct');
+RESET pg_kpart.whitelisted;
+\echo 'C10: invalid input                              -> EXPECT ERRORs'
+SELECT * FROM pg_kpart_check('CREATE TABLE x (a int)');
+SELECT * FROM pg_kpart_check('EXPLAIN SELECT * FROM acct');
+SELECT * FROM pg_kpart_check('SELECT 1; SELECT 2');
+SELECT * FROM pg_kpart_check('SELEC 1');
+SELECT * FROM pg_kpart_check('SELECT * FROM no_such_table');
+SELECT * FROM pg_kpart_check(NULL);
+\echo 'C11: no privilege on the table                  -> EXPECT ERROR'
+CREATE ROLE kp_noaccess;
+SET ROLE kp_noaccess;
+SELECT * FROM pg_kpart_check('SELECT * FROM acct');
+RESET ROLE;
+DROP ROLE kp_noaccess;
+
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

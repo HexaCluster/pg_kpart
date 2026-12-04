@@ -1,5 +1,5 @@
 # pg_kpart extension
 comment = 'Reject queries that scan all partitions without using the partition key'
-default_version = '2.0'
+default_version = '2.1'
 module_pathname = '$libdir/pg_kpart'
 relocatable = true

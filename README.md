@@ -64,7 +64,10 @@ session_preload_libraries = 'pg_kpart'
 -- or:  ALTER DATABASE mydb SET session_preload_libraries = 'pg_kpart';
 ```
 
-The `CREATE EXTENSION` step is optional and may be used just to register the extension in the `pg_catalog.pg_extension` table.
+The `CREATE EXTENSION` step is only needed for the `pg_kpart_check()`
+function (see [Checking queries without running them](#checking-queries-without-running-them));
+the check itself only requires the library to be loaded. An existing
+installation is upgraded with `ALTER EXTENSION pg_kpart UPDATE TO '2.1';`.
 
 ## Configuration (GUCs)
 
@@ -239,6 +242,37 @@ HINT:  Retry outside of the forbidden time window.
 
 Like the other settings, the GUC is `USERSET` unless `pg_kpart.nouser_change`
 is enabled, in which case only a superuser can change or clear it.
+
+## Checking queries without running them
+
+`pg_kpart_check(query text)` plans a query without executing it and
+returns one row per partitioned table that would be reported. No row means
+the query passes. It is meant to validate application queries, in a CI job
+for example, and requires `CREATE EXTENSION pg_kpart`.
+
+```sql
+SELECT * FROM pg_kpart_check('SELECT count(*) FROM measurement');
+```
+```
+  relation   | scanned_partitions | total_partitions | default_excluded |  partition_key  |                               message
+-------------+--------------------+------------------+------------------+-----------------+----------------------------------------------------------------------
+ measurement |                  4 |                4 | f                | RANGE (logdate) | query on partitioned table "measurement" would scan all 4 partitions
+```
+
+* Every table that would be reported is returned, not only the first one.
+* `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` are accepted, one
+  statement per call; they are planned, never executed. Other statements
+  raise an error.
+* Parameters (`$1`, ...) are allowed, their types are inferred from the
+  query. Without values the check is done on the plan: a parameter compared
+  to the partition key allows run-time pruning and the table is accepted.
+* `pg_kpart.blacklisted` / `whitelisted`, `min_partitions`,
+  `max_scan_ratio` and `ignore_default_partition` apply. `pg_kpart.enabled`,
+  `message_level` and the superuser exemption do not: the function always
+  checks and never raises the pg_kpart error itself.
+* As for `EXPLAIN`, the caller must have the privileges needed to run the
+  query, otherwise a permission error is raised. Planning takes the same
+  locks as `EXPLAIN` and may evaluate immutable functions.
 
 ## Notes & limitations
 

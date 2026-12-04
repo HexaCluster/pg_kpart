@@ -59,6 +59,7 @@
 #include "executor/execPartition.h"
 #include "executor/executor.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/makefuncs.h"
@@ -69,10 +70,12 @@
 #include "nodes/pg_list.h"
 #include "nodes/plannodes.h"
 #include "optimizer/planner.h"
+#include "parser/analyze.h"
 #include "parser/parsetree.h"
 #include "partitioning/partbounds.h"
 #include "partitioning/partdesc.h"
 #include "pgtime.h"
+#include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/elog.h"
@@ -82,6 +85,7 @@
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC;
 
@@ -169,6 +173,14 @@ static const struct config_enum_entry check_mode_options[] = {
  */
 static bool explain_only_pending = false;
 static int	planner_depth = 0;
+
+/*
+ * Set by pg_kpart_check() while it plans the query to check, so that the
+ * planner hook does not report it: the function returns the violations
+ * instead. Only the planner call at check_function_depth is concerned.
+ */
+static bool check_function_pending = false;
+static int	check_function_depth = 0;
 
 /* Parsed windows, set by the assign hook; NULL means no restriction. */
 static KPartTimeWindows *deny_creation_windows = NULL;
@@ -562,14 +574,24 @@ kpart_elevel(bool explain_only)
 	return pg_kpart_message_level;
 }
 
-/*
- * Report every referenced partitioned table whose leaf partitions are all
- * scanned, or at least the fraction pg_kpart.max_scan_ratio of them, without
- * run-time pruning.
- */
-static void
-kpart_report(KPartContext *cxt, int elevel)
+/* A referenced partitioned table that would be reported. */
+typedef struct KPartViolation
 {
+	Oid			root;			/* the partitioned table */
+	int			scanned;		/* leaf partitions scanned */
+	int			total;			/* leaf partitions counted */
+	bool		default_skipped;	/* default partitions were not counted */
+} KPartViolation;
+
+/*
+ * Return the list of KPartViolation for every referenced partitioned table
+ * whose leaf partitions are all scanned, or at least the fraction
+ * pg_kpart.max_scan_ratio of them, without run-time pruning.
+ */
+static List *
+kpart_find_violations(KPartContext *cxt)
+{
+	List	   *violations = NIL;
 	ListCell   *lc;
 
 	foreach(lc, cxt->roots)
@@ -618,40 +640,87 @@ kpart_report(KPartContext *cxt, int elevel)
 		if (total >= pg_kpart_min_partitions &&
 			scan_ratio_reached(scanned, total))
 		{
-			/* e.g. "RANGE (logdate)", to tell which columns to restrict */
-			char	   *keydef = TextDatumGetCString(DirectFunctionCall1(pg_get_partkeydef,
-																	 ObjectIdGetDatum(root)));
+			KPartViolation *v = (KPartViolation *) palloc(sizeof(KPartViolation));
 
-			if (scanned >= total && !default_skipped)
-				ereport(elevel,
-						(errcode(ERRCODE_PG_KPART_VIOLATION),
-						 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
-								get_rel_name(root), total),
-						 errdetail("No partition pruning is possible because the query does not restrict the partition key."),
-						 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
-								 keydef)));
-			else if (scanned >= total)
-				ereport(elevel,
-						(errcode(ERRCODE_PG_KPART_VIOLATION),
-						 errmsg("query on partitioned table \"%s\" would scan all %d non-default partitions",
-								get_rel_name(root), total),
-						 errdetail("The query does not restrict the partition key enough to prune any partition other than a default partition, which is not counted with pg_kpart.ignore_default_partition."),
-						 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
-								 keydef)));
-			else
-				ereport(elevel,
-						(errcode(ERRCODE_PG_KPART_VIOLATION),
-						 default_skipped ?
-						 errmsg("query on partitioned table \"%s\" would scan %d of its %d non-default partitions",
-								get_rel_name(root), scanned, total) :
-						 errmsg("query on partitioned table \"%s\" would scan %d of its %d partitions",
-								get_rel_name(root), scanned, total),
-						 errdetail("The query scans at least the fraction %g of the partitions set by pg_kpart.max_scan_ratio.",
-								   pg_kpart_max_scan_ratio),
-						 errhint("Restrict the partition key %s further, or set pg_kpart.enabled = off to bypass this check.",
-								 keydef)));
+			v->root = root;
+			v->scanned = scanned;
+			v->total = total;
+			v->default_skipped = default_skipped;
+			violations = lappend(violations, v);
 		}
 	}
+
+	return violations;
+}
+
+/* Partition key definition, e.g. "RANGE (logdate)". */
+static char *
+kpart_partkeydef(Oid relid)
+{
+	return TextDatumGetCString(DirectFunctionCall1(pg_get_partkeydef,
+												   ObjectIdGetDatum(relid)));
+}
+
+/* Emit the message for one violation at level elevel. */
+static void
+kpart_report_violation(KPartViolation *v, int elevel)
+{
+	/* e.g. "RANGE (logdate)", to tell which columns to restrict */
+	char	   *keydef = kpart_partkeydef(v->root);
+
+	if (v->scanned >= v->total && !v->default_skipped)
+		ereport(elevel,
+				(errcode(ERRCODE_PG_KPART_VIOLATION),
+				 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
+						get_rel_name(v->root), v->total),
+				 errdetail("No partition pruning is possible because the query does not restrict the partition key."),
+				 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
+						 keydef)));
+	else if (v->scanned >= v->total)
+		ereport(elevel,
+				(errcode(ERRCODE_PG_KPART_VIOLATION),
+				 errmsg("query on partitioned table \"%s\" would scan all %d non-default partitions",
+						get_rel_name(v->root), v->total),
+				 errdetail("The query does not restrict the partition key enough to prune any partition other than a default partition, which is not counted with pg_kpart.ignore_default_partition."),
+				 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
+						 keydef)));
+	else
+		ereport(elevel,
+				(errcode(ERRCODE_PG_KPART_VIOLATION),
+				 v->default_skipped ?
+				 errmsg("query on partitioned table \"%s\" would scan %d of its %d non-default partitions",
+						get_rel_name(v->root), v->scanned, v->total) :
+				 errmsg("query on partitioned table \"%s\" would scan %d of its %d partitions",
+						get_rel_name(v->root), v->scanned, v->total),
+				 errdetail("The query scans at least the fraction %g of the partitions set by pg_kpart.max_scan_ratio.",
+						   pg_kpart_max_scan_ratio),
+				 errhint("Restrict the partition key %s further, or set pg_kpart.enabled = off to bypass this check.",
+						 keydef)));
+}
+
+/* Same text as the primary message of kpart_report_violation(). */
+static char *
+kpart_violation_message(KPartViolation *v)
+{
+	if (v->scanned >= v->total)
+		return psprintf(v->default_skipped ?
+						"query on partitioned table \"%s\" would scan all %d non-default partitions" :
+						"query on partitioned table \"%s\" would scan all %d partitions",
+						get_rel_name(v->root), v->total);
+	return psprintf(v->default_skipped ?
+					"query on partitioned table \"%s\" would scan %d of its %d non-default partitions" :
+					"query on partitioned table \"%s\" would scan %d of its %d partitions",
+					get_rel_name(v->root), v->scanned, v->total);
+}
+
+/* Report every violation found in the walked statement. */
+static void
+kpart_report(KPartContext *cxt, int elevel)
+{
+	ListCell   *lc;
+
+	foreach(lc, kpart_find_violations(cxt))
+		kpart_report_violation((KPartViolation *) lfirst(lc), elevel);
 }
 
 /* Does this Append / MergeAppend plan node carry run-time pruning info? */
@@ -736,19 +805,29 @@ check_plan_list(List *plans, KPartContext *cxt)
 		check_plan((Plan *) lfirst(lc), cxt);
 }
 
-/* Top-level entry: build context and walk the whole PlannedStmt. */
+/*
+ * Build the context and walk the whole PlannedStmt. Returns false when the
+ * statement references no partitioned table.
+ */
+static bool
+walk_planned_stmt(PlannedStmt *pstmt, KPartContext *cxt)
+{
+	if (!kpart_init_context(cxt, pstmt))
+		return false;
+
+	check_plan(pstmt->planTree, cxt);
+	check_plan_list(pstmt->subplans, cxt);
+	return true;
+}
+
+/* Top-level entry of the plan-time check. */
 static void
 check_planned_stmt(PlannedStmt *pstmt, int elevel)
 {
 	KPartContext cxt;
 
-	if (!kpart_init_context(&cxt, pstmt))
-		return;
-
-	check_plan(pstmt->planTree, &cxt);
-	check_plan_list(pstmt->subplans, &cxt);
-
-	kpart_report(&cxt, elevel);
+	if (walk_planned_stmt(pstmt, &cxt))
+		kpart_report(&cxt, elevel);
 }
 
 /* ---- executor-time check ----------------------------------------------- */
@@ -862,6 +941,14 @@ pg_kpart_planner(Query *parse, const char *query_string, int cursorOptions,
 {
 	PlannedStmt *result;
 	bool		explain_only = false;
+	bool		from_check_function = false;
+
+	/* Planning done by pg_kpart_check(), which reports by itself. */
+	if (check_function_pending && planner_depth == check_function_depth)
+	{
+		from_check_function = true;
+		check_function_pending = false;
+	}
 
 	/*
 	 * The outermost planning done while an EXPLAIN without ANALYZE is
@@ -899,6 +986,7 @@ pg_kpart_planner(Query *parse, const char *query_string, int cursorOptions,
 	PG_END_TRY();
 
 	if (result != NULL &&
+		!from_check_function &&
 		result->commandType != CMD_UTILITY &&
 		kpart_check_wanted(KPART_CHECK_PLANNER))
 	{
@@ -1268,6 +1356,160 @@ pg_kpart_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		explain_only_pending = save_pending;
 	}
 	PG_END_TRY();
+}
+
+/* ---- pg_kpart_check() --------------------------------------------------- */
+
+PG_FUNCTION_INFO_V1(pg_kpart_check);
+
+/*
+ * Error context for pg_kpart_check(): a syntax error position refers to the
+ * checked query, not to the statement calling the function (same as SPI).
+ */
+static void
+pg_kpart_check_error_callback(void *arg)
+{
+	const char *query = (const char *) arg;
+	int			syntaxerrposition = geterrposition();
+
+	if (syntaxerrposition > 0)
+	{
+		errposition(0);
+		internalerrposition(syntaxerrposition);
+		internalerrquery(query);
+	}
+	else
+		errcontext("query checked by pg_kpart_check(): \"%s\"", query);
+}
+
+/*
+ * pg_kpart_check(query text)
+ *
+ * Plan the query, without executing it, and return one row per referenced
+ * partitioned table that the check would report. Nothing is returned when
+ * the query passes. Parameters ($1, ...) are allowed; their types are
+ * inferred, and without values the check is the plan-time one: run-time
+ * pruning on the partition key makes a table accepted. The scoping and
+ * counting settings apply (blacklist / whitelist, min_partitions,
+ * max_scan_ratio, ignore_default_partition), but not pg_kpart.enabled nor
+ * the superuser exemption: the function always checks.
+ */
+Datum
+pg_kpart_check(PG_FUNCTION_ARGS)
+{
+	char	   *query = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	TupleDesc	tupdesc;
+	Tuplestorestate *tupstore;
+	MemoryContext oldcxt;
+	List	   *raw_parsetree_list;
+	List	   *querytrees;
+	Oid		   *paramTypes = NULL;
+	int			numParams = 0;
+	ListCell   *lc;
+	ErrorContextCallback errcallback;
+
+	/* Materialize-mode set-returning function. */
+	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("set-valued function called in context that cannot accept a set")));
+	if (!(rsinfo->allowedModes & SFRM_Materialize))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("materialize mode required, but it is not allowed in this context")));
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	oldcxt = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	tupdesc = CreateTupleDescCopy(tupdesc);
+	tupstore = tuplestore_begin_heap(true, false, work_mem);
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = tupstore;
+	rsinfo->setDesc = tupdesc;
+	MemoryContextSwitchTo(oldcxt);
+
+	errcallback.callback = pg_kpart_check_error_callback;
+	errcallback.arg = (void *) query;
+	errcallback.previous = error_context_stack;
+	error_context_stack = &errcallback;
+
+	raw_parsetree_list = pg_parse_query(query);
+	if (list_length(raw_parsetree_list) != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pg_kpart_check() expects exactly one SQL statement")));
+
+#if PG_VERSION_NUM >= 150000
+	querytrees = pg_analyze_and_rewrite_varparams(linitial_node(RawStmt, raw_parsetree_list),
+												  query, &paramTypes, &numParams,
+												  NULL);
+#else
+	querytrees = pg_rewrite_query(parse_analyze_varparams(linitial_node(RawStmt, raw_parsetree_list),
+														  query, &paramTypes, &numParams));
+#endif
+
+	foreach(lc, querytrees)
+	{
+		Query	   *q = lfirst_node(Query, lc);
+		PlannedStmt *pstmt;
+		KPartContext cxt;
+		ListCell   *lc2;
+
+		if (q->commandType == CMD_UTILITY)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("pg_kpart_check() only checks SELECT, INSERT, UPDATE, DELETE and MERGE statements")));
+
+		/* Plan through the planner hooks, but without reporting. */
+		check_function_pending = true;
+		check_function_depth = planner_depth;
+		PG_TRY();
+		{
+			pstmt = pg_plan_query(q, query, CURSOR_OPT_PARALLEL_OK, NULL
+#if PG_VERSION_NUM >= 190000
+								  , NULL
+#endif
+				);
+		}
+		PG_FINALLY();
+		{
+			check_function_pending = false;
+		}
+		PG_END_TRY();
+
+		/*
+		 * The query is not executed, but tell nothing about tables the
+		 * caller is not allowed to access, as EXPLAIN does.
+		 */
+#if PG_VERSION_NUM >= 160000
+		(void) ExecCheckPermissions(pstmt->rtable, pstmt->permInfos, true);
+#else
+		(void) ExecCheckRTPerms(pstmt->rtable, true);
+#endif
+
+		if (!walk_planned_stmt(pstmt, &cxt))
+			continue;
+
+		foreach(lc2, kpart_find_violations(&cxt))
+		{
+			KPartViolation *v = (KPartViolation *) lfirst(lc2);
+			Datum		values[6];
+			bool		nulls[6] = {false, false, false, false, false, false};
+
+			values[0] = ObjectIdGetDatum(v->root);
+			values[1] = Int32GetDatum(v->scanned);
+			values[2] = Int32GetDatum(v->total);
+			values[3] = BoolGetDatum(v->default_skipped);
+			values[4] = CStringGetTextDatum(kpart_partkeydef(v->root));
+			values[5] = CStringGetTextDatum(kpart_violation_message(v));
+			tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+		}
+	}
+
+	error_context_stack = errcallback.previous;
+
+	return (Datum) 0;
 }
 
 /* ---- module init / fini ------------------------------------------------- */

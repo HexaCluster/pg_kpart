@@ -734,6 +734,147 @@ HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabl
 DEALLOCATE exq;
 RESET pg_kpart.check_mode;
 -- ========================================================================
+-- pg_kpart_check(query): plan a query without executing it and list the
+-- partitioned tables that would be reported.
+-- ========================================================================
+\echo 'C1: full scan                                   -> 1 row'
+C1: full scan                                   -> 1 row
+SELECT * FROM pg_kpart_check('SELECT count(*) FROM measurement');
+  relation   | scanned_partitions | total_partitions | default_excluded |  partition_key  |                               message                                
+-------------+--------------------+------------------+------------------+-----------------+----------------------------------------------------------------------
+ measurement |                  4 |                4 | f                | RANGE (logdate) | query on partitioned table "measurement" would scan all 4 partitions
+(1 row)
+
+\echo 'C2: partition key restricted                    -> no row'
+C2: partition key restricted                    -> no row
+SELECT * FROM pg_kpart_check($$SELECT * FROM measurement WHERE logdate = '2024-03-01'$$);
+ relation | scanned_partitions | total_partitions | default_excluded | partition_key | message 
+----------+--------------------+------------------+------------------+---------------+---------
+(0 rows)
+
+\echo 'C3: two tables scanned in full, both returned   -> 2 rows'
+C3: two tables scanned in full, both returned   -> 2 rows
+SELECT relation, scanned_partitions, total_partitions, partition_key
+  FROM pg_kpart_check('SELECT * FROM measurement m, acct a WHERE m.city_id = a.balance')
+ ORDER BY relation::text;
+  relation   | scanned_partitions | total_partitions |  partition_key  
+-------------+--------------------+------------------+-----------------
+ acct        |                  3 |                3 | LIST (region)
+ measurement |                  4 |                4 | RANGE (logdate)
+(2 rows)
+
+\echo 'C4: parameter on the partition key              -> no row'
+C4: parameter on the partition key              -> no row
+SELECT * FROM pg_kpart_check('SELECT * FROM measurement WHERE logdate = $1');
+ relation | scanned_partitions | total_partitions | default_excluded | partition_key | message 
+----------+--------------------+------------------+------------------+---------------+---------
+(0 rows)
+
+\echo 'C5: parameter on another column                 -> 1 row'
+C5: parameter on another column                 -> 1 row
+SELECT relation FROM pg_kpart_check('SELECT * FROM measurement WHERE city_id = $1');
+  relation   
+-------------
+ measurement
+(1 row)
+
+\echo 'C6: DML is checked, never executed              -> 1 row, data kept'
+C6: DML is checked, never executed              -> 1 row, data kept
+SET pg_kpart.enabled = off;
+INSERT INTO acct VALUES ('eu', 10), ('na', 20);
+SET pg_kpart.enabled = on;
+SELECT relation, message FROM pg_kpart_check('DELETE FROM acct WHERE balance > 0');
+ relation |                            message                            
+----------+---------------------------------------------------------------
+ acct     | query on partitioned table "acct" would scan all 3 partitions
+(1 row)
+
+SELECT relation FROM pg_kpart_check($$UPDATE acct SET balance = 0 WHERE region = 'eu'$$);
+ relation 
+----------
+(0 rows)
+
+SET pg_kpart.enabled = off;
+SELECT count(*) AS rows_kept FROM acct;
+ rows_kept 
+-----------
+         2
+(1 row)
+
+\echo 'C7: works with pg_kpart.enabled = off           -> 1 row'
+C7: works with pg_kpart.enabled = off           -> 1 row
+SELECT relation FROM pg_kpart_check('SELECT * FROM acct');
+ relation 
+----------
+ acct
+(1 row)
+
+SET pg_kpart.enabled = on;
+DELETE FROM acct WHERE region IN ('eu', 'na');
+\echo 'C8: check_mode = planner does not raise         -> 1 row'
+C8: check_mode = planner does not raise         -> 1 row
+SET pg_kpart.check_mode = planner;
+SELECT relation FROM pg_kpart_check('SELECT * FROM acct');
+ relation 
+----------
+ acct
+(1 row)
+
+RESET pg_kpart.check_mode;
+\echo 'C9: settings apply (max_scan_ratio, whitelist) -> 1 row, no row'
+C9: settings apply (max_scan_ratio, whitelist) -> 1 row, no row
+SET pg_kpart.max_scan_ratio = 0.75;
+SELECT relation, scanned_partitions, total_partitions, message
+  FROM pg_kpart_check($$SELECT * FROM measurement WHERE logdate >= '2025-01-01'$$);
+  relation   | scanned_partitions | total_partitions |                                  message                                  
+-------------+--------------------+------------------+---------------------------------------------------------------------------
+ measurement |                  3 |                4 | query on partitioned table "measurement" would scan 3 of its 4 partitions
+(1 row)
+
+RESET pg_kpart.max_scan_ratio;
+SET pg_kpart.whitelisted = 'acct';
+SELECT relation FROM pg_kpart_check('SELECT * FROM acct');
+ relation 
+----------
+(0 rows)
+
+RESET pg_kpart.whitelisted;
+\echo 'C10: invalid input                              -> EXPECT ERRORs'
+C10: invalid input                              -> EXPECT ERRORs
+SELECT * FROM pg_kpart_check('CREATE TABLE x (a int)');
+ERROR:  pg_kpart_check() only checks SELECT, INSERT, UPDATE, DELETE and MERGE statements
+CONTEXT:  query checked by pg_kpart_check(): "CREATE TABLE x (a int)"
+SELECT * FROM pg_kpart_check('EXPLAIN SELECT * FROM acct');
+ERROR:  pg_kpart_check() only checks SELECT, INSERT, UPDATE, DELETE and MERGE statements
+CONTEXT:  query checked by pg_kpart_check(): "EXPLAIN SELECT * FROM acct"
+SELECT * FROM pg_kpart_check('SELECT 1; SELECT 2');
+ERROR:  pg_kpart_check() expects exactly one SQL statement
+CONTEXT:  query checked by pg_kpart_check(): "SELECT 1; SELECT 2"
+SELECT * FROM pg_kpart_check('SELEC 1');
+ERROR:  syntax error at or near "SELEC"
+LINE 1: SELEC 1
+        ^
+QUERY:  SELEC 1
+SELECT * FROM pg_kpart_check('SELECT * FROM no_such_table');
+ERROR:  relation "no_such_table" does not exist
+LINE 1: SELECT * FROM no_such_table
+                      ^
+QUERY:  SELECT * FROM no_such_table
+SELECT * FROM pg_kpart_check(NULL);
+ relation | scanned_partitions | total_partitions | default_excluded | partition_key | message 
+----------+--------------------+------------------+------------------+---------------+---------
+(0 rows)
+
+\echo 'C11: no privilege on the table                  -> EXPECT ERROR'
+C11: no privilege on the table                  -> EXPECT ERROR
+CREATE ROLE kp_noaccess;
+SET ROLE kp_noaccess;
+SELECT * FROM pg_kpart_check('SELECT * FROM acct');
+ERROR:  permission denied for table acct
+CONTEXT:  query checked by pg_kpart_check(): "SELECT * FROM acct"
+RESET ROLE;
+DROP ROLE kp_noaccess;
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'
