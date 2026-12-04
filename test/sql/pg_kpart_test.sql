@@ -183,7 +183,7 @@ EXECUTE eq(DATE '2025-12-01');
 \echo 'E3: generic plan, parameter matching every partition -> EXPECT ERROR'
 EXECUTE eq(DATE '1900-01-01');
 
-\echo 'E4: EXPLAIN of the same generic plan                 -> EXPECT ERROR'
+\echo 'E4: EXPLAIN of the same generic plan                 -> EXPECT WARNING + plan'
 EXPLAIN (COSTS OFF) EXECUTE eq(DATE '1900-01-01');
 
 \echo 'E5: cached plan built while the check was disabled   -> EXPECT ERROR'
@@ -329,6 +329,54 @@ RESET pg_kpart.ignore_default_partition;
 \echo 'D10: off, same query, 2 of 3 leaves           -> EXPECT OK'
 SELECT count(*) FROM dr WHERE s = 1;
 DROP TABLE dp, dq, dr;
+
+-- ========================================================================
+-- EXPLAIN without ANALYZE does not run the query: it is reported at
+-- pg_kpart.explain_message_level (WARNING by default) so the plan is shown.
+-- ========================================================================
+\echo 'EX1: default explain_message_level'
+SHOW pg_kpart.explain_message_level;
+
+\echo 'EX2: EXPLAIN of a full scan                       -> EXPECT WARNING + plan'
+EXPLAIN (COSTS OFF) SELECT * FROM acct;
+\echo 'EX3: EXPLAIN (ANALYZE false) of a full scan       -> EXPECT WARNING + plan'
+EXPLAIN (ANALYZE false, COSTS OFF) SELECT * FROM acct;
+\echo 'EX4: EXPLAIN ANALYZE runs the query               -> EXPECT ERROR'
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM acct;
+\echo 'EX5: the query itself                             -> EXPECT ERROR'
+SELECT * FROM acct;
+
+\echo 'EX6: explain_message_level = error                -> EXPECT ERROR'
+SET pg_kpart.explain_message_level = error;
+EXPLAIN (COSTS OFF) SELECT * FROM acct;
+RESET pg_kpart.explain_message_level;
+
+\echo 'EX7: message_level lower than explain level       -> EXPECT NOTICE + plan'
+SET pg_kpart.message_level = notice;
+EXPLAIN (COSTS OFF) SELECT * FROM acct;
+SET pg_kpart.message_level = error;
+
+\echo 'EX8: EXPLAIN through PL/pgSQL                     -> EXPECT WARNING'
+DO $$
+DECLARE l text;
+BEGIN
+  FOR l IN EXPLAIN (COSTS OFF) SELECT * FROM acct LOOP END LOOP;
+  RAISE NOTICE 'plan displayed';
+END $$;
+
+\echo 'EX9: check_mode = planner'
+SET pg_kpart.check_mode = planner;
+\echo '   EXPLAIN                                        -> EXPECT WARNING + plan'
+EXPLAIN (COSTS OFF) SELECT * FROM acct;
+\echo '   EXPLAIN ANALYZE                                -> EXPECT ERROR'
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM acct;
+\echo '   the next query is checked at its own level     -> EXPECT ERROR'
+SELECT * FROM acct;
+\echo '   EXPLAIN EXECUTE                                -> EXPECT WARNING + plan'
+PREPARE exq AS SELECT * FROM acct;
+EXPLAIN (COSTS OFF) EXECUTE exq;
+DEALLOCATE exq;
+RESET pg_kpart.check_mode;
 
 -- ========================================================================
 -- Modes

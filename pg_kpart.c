@@ -55,6 +55,7 @@
 #include "catalog/namespace.h"
 #include "catalog/partition.h"
 #include "catalog/pg_class.h"
+#include "commands/defrem.h"
 #include "executor/execPartition.h"
 #include "executor/executor.h"
 #include "fmgr.h"
@@ -142,6 +143,7 @@ static int  pg_kpart_min_partitions = 2;
 static double pg_kpart_max_scan_ratio = 1.0;
 static bool pg_kpart_ignore_default = false;
 static int  pg_kpart_message_level = ERROR;
+static int  pg_kpart_explain_message_level = WARNING;
 static char *pg_kpart_blacklist = NULL;
 static char *pg_kpart_whitelist = NULL;
 static char *pg_kpart_deny_creation = NULL;
@@ -160,6 +162,13 @@ static const struct config_enum_entry check_mode_options[] = {
 	{"executor", KPART_CHECK_EXECUTOR, false},
 	{NULL, 0, false}
 };
+
+/*
+ * Planner mode only: set while an EXPLAIN without ANALYZE is processed,
+ * until the planning of the explained query consumes it.
+ */
+static bool explain_only_pending = false;
+static int	planner_depth = 0;
 
 /* Parsed windows, set by the assign hook; NULL means no restriction. */
 static KPartTimeWindows *deny_creation_windows = NULL;
@@ -541,12 +550,25 @@ scan_ratio_reached(int scanned, int total)
 }
 
 /*
+ * Message level to use: a plain EXPLAIN (without ANALYZE) does not run the
+ * query, so it is reported at pg_kpart.explain_message_level, unless
+ * pg_kpart.message_level is lower.
+ */
+static int
+kpart_elevel(bool explain_only)
+{
+	if (explain_only)
+		return Min(pg_kpart_message_level, pg_kpart_explain_message_level);
+	return pg_kpart_message_level;
+}
+
+/*
  * Report every referenced partitioned table whose leaf partitions are all
  * scanned, or at least the fraction pg_kpart.max_scan_ratio of them, without
  * run-time pruning.
  */
 static void
-kpart_report(KPartContext *cxt)
+kpart_report(KPartContext *cxt, int elevel)
 {
 	ListCell   *lc;
 
@@ -601,7 +623,7 @@ kpart_report(KPartContext *cxt)
 																	 ObjectIdGetDatum(root)));
 
 			if (scanned >= total && !default_skipped)
-				ereport(pg_kpart_message_level,
+				ereport(elevel,
 						(errcode(ERRCODE_PG_KPART_VIOLATION),
 						 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
 								get_rel_name(root), total),
@@ -609,7 +631,7 @@ kpart_report(KPartContext *cxt)
 						 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
 								 keydef)));
 			else if (scanned >= total)
-				ereport(pg_kpart_message_level,
+				ereport(elevel,
 						(errcode(ERRCODE_PG_KPART_VIOLATION),
 						 errmsg("query on partitioned table \"%s\" would scan all %d non-default partitions",
 								get_rel_name(root), total),
@@ -617,7 +639,7 @@ kpart_report(KPartContext *cxt)
 						 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
 								 keydef)));
 			else
-				ereport(pg_kpart_message_level,
+				ereport(elevel,
 						(errcode(ERRCODE_PG_KPART_VIOLATION),
 						 default_skipped ?
 						 errmsg("query on partitioned table \"%s\" would scan %d of its %d non-default partitions",
@@ -716,7 +738,7 @@ check_plan_list(List *plans, KPartContext *cxt)
 
 /* Top-level entry: build context and walk the whole PlannedStmt. */
 static void
-check_planned_stmt(PlannedStmt *pstmt)
+check_planned_stmt(PlannedStmt *pstmt, int elevel)
 {
 	KPartContext cxt;
 
@@ -726,7 +748,7 @@ check_planned_stmt(PlannedStmt *pstmt)
 	check_plan(pstmt->planTree, &cxt);
 	check_plan_list(pstmt->subplans, &cxt);
 
-	kpart_report(&cxt);
+	kpart_report(&cxt, elevel);
 }
 
 /* ---- executor-time check ----------------------------------------------- */
@@ -780,7 +802,7 @@ check_planstate_walker(PlanState *ps, void *context)
 
 /* Check an initialized executor tree. */
 static void
-check_query_desc(QueryDesc *queryDesc)
+check_query_desc(QueryDesc *queryDesc, int elevel)
 {
 	KPartContext cxt;
 	MemoryContext tmpcxt;
@@ -795,7 +817,7 @@ check_query_desc(QueryDesc *queryDesc)
 	if (kpart_init_context(&cxt, queryDesc->plannedstmt))
 	{
 		(void) check_planstate_walker(queryDesc->planstate, &cxt);
-		kpart_report(&cxt);
+		kpart_report(&cxt, elevel);
 	}
 
 	MemoryContextSwitchTo(oldcxt);
@@ -824,7 +846,8 @@ pg_kpart_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		queryDesc->plannedstmt->commandType != CMD_UTILITY &&
 		!IsParallelWorker() &&
 		kpart_check_wanted(KPART_CHECK_EXECUTOR))
-		check_query_desc(queryDesc);
+		check_query_desc(queryDesc,
+						 kpart_elevel((eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0));
 }
 
 /* ---- planner hook ------------------------------------------------------- */
@@ -838,27 +861,48 @@ pg_kpart_planner(Query *parse, const char *query_string, int cursorOptions,
 				 )
 {
 	PlannedStmt *result;
+	bool		explain_only = false;
 
-	if (prev_planner_hook)
-		result = prev_planner_hook(parse, query_string, cursorOptions,
-								   boundParams
+	/*
+	 * The outermost planning done while an EXPLAIN without ANALYZE is
+	 * processed is the one of the explained query; queries planned below it
+	 * (e.g. SPI calls during constant folding) are really executed.
+	 */
+	if (planner_depth == 0 && explain_only_pending)
+	{
+		explain_only = true;
+		explain_only_pending = false;
+	}
+
+	planner_depth++;
+	PG_TRY();
+	{
+		if (prev_planner_hook)
+			result = prev_planner_hook(parse, query_string, cursorOptions,
+									   boundParams
 #if PG_VERSION_NUM >= 190000
-								   , es
+									   , es
 #endif
-								   );
-	else
-		result = standard_planner(parse, query_string, cursorOptions,
-								  boundParams
+									   );
+		else
+			result = standard_planner(parse, query_string, cursorOptions,
+									  boundParams
 #if PG_VERSION_NUM >= 190000
-								   , es
+									  , es
 #endif
-								  );
+									  );
+	}
+	PG_FINALLY();
+	{
+		planner_depth--;
+	}
+	PG_END_TRY();
 
 	if (result != NULL &&
 		result->commandType != CMD_UTILITY &&
 		kpart_check_wanted(KPART_CHECK_PLANNER))
 	{
-		check_planned_stmt(result);
+		check_planned_stmt(result, kpart_elevel(explain_only));
 	}
 
 	return result;
@@ -1160,6 +1204,26 @@ check_partition_creation(Node *parsetree)
 
 /* ---- utility hook ------------------------------------------------------- */
 
+/* Is this an EXPLAIN without the ANALYZE option? */
+static bool
+is_explain_only(Node *parsetree)
+{
+	ListCell   *lc;
+	bool		analyze = false;
+
+	if (parsetree == NULL || !IsA(parsetree, ExplainStmt))
+		return false;
+
+	foreach(lc, ((ExplainStmt *) parsetree)->options)
+	{
+		DefElem    *opt = (DefElem *) lfirst(lc);
+
+		if (strcmp(opt->defname, "analyze") == 0)
+			analyze = defGetBoolean(opt);
+	}
+	return !analyze;
+}
+
 static void
 pg_kpart_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 #if PG_VERSION_NUM >= 140000
@@ -1171,22 +1235,39 @@ pg_kpart_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 						DestReceiver *dest,
 						QueryCompletion *qc)
 {
+	bool		save_pending = explain_only_pending;
+
 	/* Never interfere with pg_upgrade restoring the schema. */
 	if (deny_creation_windows != NULL && !IsBinaryUpgrade)
 		check_partition_creation(pstmt->utilityStmt);
 
-	if (prev_ProcessUtility_hook)
-		prev_ProcessUtility_hook(pstmt, queryString,
+	/*
+	 * In planner mode, remember that the query about to be planned is only
+	 * explained. In executor mode, EXEC_FLAG_EXPLAIN_ONLY tells it.
+	 */
+	if (pg_kpart_check_mode == KPART_CHECK_PLANNER)
+		explain_only_pending = is_explain_only(pstmt->utilityStmt);
+
+	PG_TRY();
+	{
+		if (prev_ProcessUtility_hook)
+			prev_ProcessUtility_hook(pstmt, queryString,
 #if PG_VERSION_NUM >= 140000
-								 readOnlyTree,
+									 readOnlyTree,
 #endif
-								 context, params, queryEnv, dest, qc);
-	else
-		standard_ProcessUtility(pstmt, queryString,
+									 context, params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString,
 #if PG_VERSION_NUM >= 140000
-								readOnlyTree,
+									readOnlyTree,
 #endif
-								context, params, queryEnv, dest, qc);
+									context, params, queryEnv, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		explain_only_pending = save_pending;
+	}
+	PG_END_TRY();
 }
 
 /* ---- module init / fini ------------------------------------------------- */
@@ -1276,6 +1357,18 @@ _PG_init(void)
 							 &pg_kpart_check_mode,
 							 KPART_CHECK_EXECUTOR,
 							 check_mode_options,
+							 context,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomEnumVariable("pg_kpart.explain_message_level",
+							 "Message level emitted for a plain EXPLAIN of a full partition scan.",
+							 "Used for EXPLAIN without ANALYZE, which does not run "
+							 "the query, when lower than pg_kpart.message_level, so "
+							 "that the plan can still be displayed.",
+							 &pg_kpart_explain_message_level,
+							 WARNING,
+							 message_level_options,
 							 context,
 							 0,
 							 NULL, NULL, NULL);

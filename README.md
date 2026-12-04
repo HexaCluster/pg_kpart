@@ -77,6 +77,7 @@ The `CREATE EXTENSION` step is optional and may be used just to register the ext
 | `pg_kpart.min_partitions` | `2` | Only check tables with at least this many leaf partitions. |
 | `pg_kpart.max_scan_ratio` | `1` | Report a query that scans at least this fraction (`0` to `1`) of the leaf partitions of a table, not only all of them. `1` = only full scans. See [Reporting scans of most partitions](#reporting-scans-of-most-partitions). |
 | `pg_kpart.check_superuser` | `off` | When `off`, superusers bypass the check. |
+| `pg_kpart.explain_message_level` | `warning` | Level used for an `EXPLAIN` without `ANALYZE`, which does not run the query, when lower than `pg_kpart.message_level`: by default the plan is displayed with a warning. Set to `error` to make `EXPLAIN` fail as the query would. |
 | `pg_kpart.blacklisted` | _(empty)_ | Comma-separated partitioned tables the check applies to, **and their sub-partitions**. When set, only these tables are checked and `pg_kpart.whitelisted` is ignored. Empty = all partitioned tables. |
 | `pg_kpart.whitelisted` | _(empty)_ | Comma-separated partitioned tables exempt from the check, **and their sub-partitions**. Ignored when `pg_kpart.blacklisted` is set. |
 | `pg_kpart.nouser_change` | `off` | When `on`, disallow non superuser roles to mofidy the settings of the pg_kpart extension. |
@@ -243,8 +244,14 @@ is enabled, in which case only a superuser can change or clear it.
 
 * A predicate that happens to match *all* partitions (e.g. `logdate > '1900-01-01'`)
   is treated as a full scan and rejected - it is one, in practice.
-* The check also covers `UPDATE`/`DELETE` and `EXPLAIN` (without `ANALYZE`),
-  since those go through the planner and the executor startup too.
+* The check also covers `UPDATE`/`DELETE` and `EXPLAIN`, since those go
+  through the planner and the executor startup too. An `EXPLAIN` without
+  `ANALYZE` does not run the query, so it is reported at
+  `pg_kpart.explain_message_level` (`warning` by default) and the plan is
+  still displayed, which helps to see why no pruning happens. `EXPLAIN
+  ANALYZE` runs the query and is reported at `pg_kpart.message_level`. If
+  `EXPLAIN` is used to validate queries, in a CI job for example, set
+  `pg_kpart.explain_message_level = error`.
 * In parallel queries the check is done by the leader only.
 * The check is a guardrail, not a hard barrier. `pg_kpart.enabled` and
   `pg_kpart.message_level` are `USERSET` GUCs, so any role can run

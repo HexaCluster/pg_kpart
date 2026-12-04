@@ -283,12 +283,26 @@ EXECUTE eq(DATE '1900-01-01');
 ERROR:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
 HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
-\echo 'E4: EXPLAIN of the same generic plan                 -> EXPECT ERROR'
-E4: EXPLAIN of the same generic plan                 -> EXPECT ERROR
+\echo 'E4: EXPLAIN of the same generic plan                 -> EXPECT WARNING + plan'
+E4: EXPLAIN of the same generic plan                 -> EXPECT WARNING + plan
 EXPLAIN (COSTS OFF) EXECUTE eq(DATE '1900-01-01');
-ERROR:  query on partitioned table "measurement" would scan all 4 partitions
+WARNING:  query on partitioned table "measurement" would scan all 4 partitions
 DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
 HINT:  Add a condition on the partition key RANGE (logdate), or set pg_kpart.enabled = off to bypass this check.
+                   QUERY PLAN                    
+-------------------------------------------------
+ Aggregate
+   ->  Append
+         ->  Seq Scan on m_2024 measurement_1
+               Filter: (logdate > $1)
+         ->  Seq Scan on m_2025_h1 measurement_2
+               Filter: (logdate > $1)
+         ->  Seq Scan on m_2025_h2 measurement_3
+               Filter: (logdate > $1)
+         ->  Seq Scan on m_2026 measurement_4
+               Filter: (logdate > $1)
+(10 rows)
+
 \echo 'E5: cached plan built while the check was disabled   -> EXPECT ERROR'
 E5: cached plan built while the check was disabled   -> EXPECT ERROR
 SET pg_kpart.enabled = off;
@@ -585,6 +599,140 @@ SELECT count(*) FROM dr WHERE s = 1;
 (1 row)
 
 DROP TABLE dp, dq, dr;
+-- ========================================================================
+-- EXPLAIN without ANALYZE does not run the query: it is reported at
+-- pg_kpart.explain_message_level (WARNING by default) so the plan is shown.
+-- ========================================================================
+\echo 'EX1: default explain_message_level'
+EX1: default explain_message_level
+SHOW pg_kpart.explain_message_level;
+ pg_kpart.explain_message_level 
+--------------------------------
+ warning
+(1 row)
+
+\echo 'EX2: EXPLAIN of a full scan                       -> EXPECT WARNING + plan'
+EX2: EXPLAIN of a full scan                       -> EXPECT WARNING + plan
+EXPLAIN (COSTS OFF) SELECT * FROM acct;
+WARNING:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+             QUERY PLAN             
+------------------------------------
+ Append
+   ->  Seq Scan on acct_emea acct_1
+   ->  Seq Scan on acct_apac acct_2
+   ->  Seq Scan on acct_amer acct_3
+(4 rows)
+
+\echo 'EX3: EXPLAIN (ANALYZE false) of a full scan       -> EXPECT WARNING + plan'
+EX3: EXPLAIN (ANALYZE false) of a full scan       -> EXPECT WARNING + plan
+EXPLAIN (ANALYZE false, COSTS OFF) SELECT * FROM acct;
+WARNING:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+             QUERY PLAN             
+------------------------------------
+ Append
+   ->  Seq Scan on acct_emea acct_1
+   ->  Seq Scan on acct_apac acct_2
+   ->  Seq Scan on acct_amer acct_3
+(4 rows)
+
+\echo 'EX4: EXPLAIN ANALYZE runs the query               -> EXPECT ERROR'
+EX4: EXPLAIN ANALYZE runs the query               -> EXPECT ERROR
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+\echo 'EX5: the query itself                             -> EXPECT ERROR'
+EX5: the query itself                             -> EXPECT ERROR
+SELECT * FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+\echo 'EX6: explain_message_level = error                -> EXPECT ERROR'
+EX6: explain_message_level = error                -> EXPECT ERROR
+SET pg_kpart.explain_message_level = error;
+EXPLAIN (COSTS OFF) SELECT * FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+RESET pg_kpart.explain_message_level;
+\echo 'EX7: message_level lower than explain level       -> EXPECT NOTICE + plan'
+EX7: message_level lower than explain level       -> EXPECT NOTICE + plan
+SET pg_kpart.message_level = notice;
+EXPLAIN (COSTS OFF) SELECT * FROM acct;
+NOTICE:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+             QUERY PLAN             
+------------------------------------
+ Append
+   ->  Seq Scan on acct_emea acct_1
+   ->  Seq Scan on acct_apac acct_2
+   ->  Seq Scan on acct_amer acct_3
+(4 rows)
+
+SET pg_kpart.message_level = error;
+\echo 'EX8: EXPLAIN through PL/pgSQL                     -> EXPECT WARNING'
+EX8: EXPLAIN through PL/pgSQL                     -> EXPECT WARNING
+DO $$
+DECLARE l text;
+BEGIN
+  FOR l IN EXPLAIN (COSTS OFF) SELECT * FROM acct LOOP END LOOP;
+  RAISE NOTICE 'plan displayed';
+END $$;
+WARNING:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+NOTICE:  plan displayed
+\echo 'EX9: check_mode = planner'
+EX9: check_mode = planner
+SET pg_kpart.check_mode = planner;
+\echo '   EXPLAIN                                        -> EXPECT WARNING + plan'
+   EXPLAIN                                        -> EXPECT WARNING + plan
+EXPLAIN (COSTS OFF) SELECT * FROM acct;
+WARNING:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+             QUERY PLAN             
+------------------------------------
+ Append
+   ->  Seq Scan on acct_emea acct_1
+   ->  Seq Scan on acct_apac acct_2
+   ->  Seq Scan on acct_amer acct_3
+(4 rows)
+
+\echo '   EXPLAIN ANALYZE                                -> EXPECT ERROR'
+   EXPLAIN ANALYZE                                -> EXPECT ERROR
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+\echo '   the next query is checked at its own level     -> EXPECT ERROR'
+   the next query is checked at its own level     -> EXPECT ERROR
+SELECT * FROM acct;
+ERROR:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+\echo '   EXPLAIN EXECUTE                                -> EXPECT WARNING + plan'
+   EXPLAIN EXECUTE                                -> EXPECT WARNING + plan
+PREPARE exq AS SELECT * FROM acct;
+EXPLAIN (COSTS OFF) EXECUTE exq;
+WARNING:  query on partitioned table "acct" would scan all 3 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key LIST (region), or set pg_kpart.enabled = off to bypass this check.
+             QUERY PLAN             
+------------------------------------
+ Append
+   ->  Seq Scan on acct_emea acct_1
+   ->  Seq Scan on acct_apac acct_2
+   ->  Seq Scan on acct_amer acct_3
+(4 rows)
+
+DEALLOCATE exq;
+RESET pg_kpart.check_mode;
 -- ========================================================================
 -- Modes
 -- ========================================================================
