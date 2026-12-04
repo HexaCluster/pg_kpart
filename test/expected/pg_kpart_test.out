@@ -492,6 +492,100 @@ RESET enable_hashjoin;
 RESET enable_mergejoin;
 RESET pg_kpart.max_scan_ratio;
 -- ========================================================================
+-- pg_kpart.ignore_default_partition: do not count the default partitions
+-- ========================================================================
+CREATE TABLE dp (k int) PARTITION BY RANGE (k);
+CREATE TABLE dp_a PARTITION OF dp FOR VALUES FROM (0) TO (100);
+CREATE TABLE dp_b PARTITION OF dp FOR VALUES FROM (100) TO (200);
+CREATE TABLE dp_c PARTITION OF dp FOR VALUES FROM (200) TO (300);
+CREATE TABLE dp_def PARTITION OF dp DEFAULT;
+\echo 'D1: default setting'
+D1: default setting
+SHOW pg_kpart.ignore_default_partition;
+ pg_kpart.ignore_default_partition 
+-----------------------------------
+ off
+(1 row)
+
+\echo 'D2: off, every partition but the default one  -> EXPECT OK'
+D2: off, every partition but the default one  -> EXPECT OK
+SELECT count(*) FROM dp WHERE k >= 0 AND k < 300;
+ count 
+-------
+     0
+(1 row)
+
+SET pg_kpart.ignore_default_partition = on;
+\echo 'D3: on, every partition but the default one   -> EXPECT ERROR'
+D3: on, every partition but the default one   -> EXPECT ERROR
+SELECT count(*) FROM dp WHERE k >= 0 AND k < 300;
+ERROR:  query on partitioned table "dp" would scan all 3 non-default partitions
+DETAIL:  The query does not restrict the partition key enough to prune any partition other than a default partition, which is not counted with pg_kpart.ignore_default_partition.
+HINT:  Add a condition on the partition key RANGE (k), or set pg_kpart.enabled = off to bypass this check.
+\echo 'D4: on, full scan                             -> EXPECT ERROR'
+D4: on, full scan                             -> EXPECT ERROR
+SELECT count(*) FROM dp;
+ERROR:  query on partitioned table "dp" would scan all 3 non-default partitions
+DETAIL:  The query does not restrict the partition key enough to prune any partition other than a default partition, which is not counted with pg_kpart.ignore_default_partition.
+HINT:  Add a condition on the partition key RANGE (k), or set pg_kpart.enabled = off to bypass this check.
+\echo 'D5: on, 2 of the 3 non-default partitions     -> EXPECT OK'
+D5: on, 2 of the 3 non-default partitions     -> EXPECT OK
+SELECT count(*) FROM dp WHERE k >= 100;
+ count 
+-------
+     0
+(1 row)
+
+\echo 'D6: on, only the default partition            -> EXPECT OK'
+D6: on, only the default partition            -> EXPECT OK
+SELECT count(*) FROM dp WHERE k >= 1000;
+ count 
+-------
+     0
+(1 row)
+
+\echo 'D7: on with max_scan_ratio 0.6, 2 of 3        -> EXPECT ERROR'
+D7: on with max_scan_ratio 0.6, 2 of 3        -> EXPECT ERROR
+SET pg_kpart.max_scan_ratio = 0.6;
+SELECT count(*) FROM dp WHERE k >= 100;
+ERROR:  query on partitioned table "dp" would scan 2 of its 3 non-default partitions
+DETAIL:  The query scans at least the fraction 0.6 of the partitions set by pg_kpart.max_scan_ratio.
+HINT:  Restrict the partition key RANGE (k) further, or set pg_kpart.enabled = off to bypass this check.
+RESET pg_kpart.max_scan_ratio;
+\echo 'D8: on, default partition itself partitioned  -> EXPECT ERROR (all 2)'
+D8: on, default partition itself partitioned  -> EXPECT ERROR (all 2)
+CREATE TABLE dq (k int, s int) PARTITION BY RANGE (k);
+CREATE TABLE dq_a PARTITION OF dq FOR VALUES FROM (0) TO (100);
+CREATE TABLE dq_b PARTITION OF dq FOR VALUES FROM (100) TO (200);
+CREATE TABLE dq_def PARTITION OF dq DEFAULT PARTITION BY LIST (s);
+CREATE TABLE dq_def_1 PARTITION OF dq_def FOR VALUES IN (1);
+CREATE TABLE dq_def_2 PARTITION OF dq_def FOR VALUES IN (2);
+SELECT count(*) FROM dq WHERE k >= 0 AND k < 200;
+ERROR:  query on partitioned table "dq" would scan all 2 non-default partitions
+DETAIL:  The query does not restrict the partition key enough to prune any partition other than a default partition, which is not counted with pg_kpart.ignore_default_partition.
+HINT:  Add a condition on the partition key RANGE (k), or set pg_kpart.enabled = off to bypass this check.
+\echo 'D9: on, sub-level default partition          -> EXPECT ERROR (all 2)'
+D9: on, sub-level default partition          -> EXPECT ERROR (all 2)
+CREATE TABLE dr (k int, s int) PARTITION BY RANGE (k);
+CREATE TABLE dr_a PARTITION OF dr FOR VALUES FROM (0) TO (100) PARTITION BY LIST (s);
+CREATE TABLE dr_a_1 PARTITION OF dr_a FOR VALUES IN (1);
+CREATE TABLE dr_a_def PARTITION OF dr_a DEFAULT;
+CREATE TABLE dr_b PARTITION OF dr FOR VALUES FROM (100) TO (200);
+SELECT count(*) FROM dr WHERE s = 1;
+ERROR:  query on partitioned table "dr" would scan all 2 non-default partitions
+DETAIL:  The query does not restrict the partition key enough to prune any partition other than a default partition, which is not counted with pg_kpart.ignore_default_partition.
+HINT:  Add a condition on the partition key RANGE (k), or set pg_kpart.enabled = off to bypass this check.
+RESET pg_kpart.ignore_default_partition;
+\echo 'D10: off, same query, 2 of 3 leaves           -> EXPECT OK'
+D10: off, same query, 2 of 3 leaves           -> EXPECT OK
+SELECT count(*) FROM dr WHERE s = 1;
+ count 
+-------
+     0
+(1 row)
+
+DROP TABLE dp, dq, dr;
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

@@ -69,6 +69,7 @@
 #include "nodes/plannodes.h"
 #include "optimizer/planner.h"
 #include "parser/parsetree.h"
+#include "partitioning/partbounds.h"
 #include "partitioning/partdesc.h"
 #include "pgtime.h"
 #include "tcop/utility.h"
@@ -139,6 +140,7 @@ static bool pg_kpart_check_superuser = false;
 static bool pg_kpart_nouser_change = false;
 static int  pg_kpart_min_partitions = 2;
 static double pg_kpart_max_scan_ratio = 1.0;
+static bool pg_kpart_ignore_default = false;
 static int  pg_kpart_message_level = ERROR;
 static char *pg_kpart_blacklist = NULL;
 static char *pg_kpart_whitelist = NULL;
@@ -206,18 +208,24 @@ void		_PG_fini(void);
 
 /* ---- helpers ------------------------------------------------------------ */
 
-/* Recursively count the leaf partitions below relid. */
-static int
-count_leaf_partitions(Oid relid)
+/*
+ * Recursively collect the OIDs of the leaf partitions below relid into
+ * *leaves. When skip_default is true, the default partition of every
+ * partitioned table met, with all the partitions below it, is left out and
+ * *skipped is set.
+ */
+static void
+collect_leaf_partitions(Oid relid, bool skip_default, List **leaves,
+						bool *skipped)
 {
 	Relation	rel;
-	int			count = 0;
 
 	rel = table_open(relid, AccessShareLock);
 
 	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 	{
 		PartitionDesc pd;
+		int			default_index = -1;
 		int			i;
 
 #if PG_VERSION_NUM >= 140000
@@ -225,14 +233,24 @@ count_leaf_partitions(Oid relid)
 #else
 		pd = RelationGetPartitionDesc(rel);
 #endif
+		if (skip_default && pd->nparts > 0 &&
+			partition_bound_has_default(pd->boundinfo))
+			default_index = pd->boundinfo->default_index;
+
 		for (i = 0; i < pd->nparts; i++)
-			count += count_leaf_partitions(pd->oids[i]);
+		{
+			if (i == default_index)
+			{
+				*skipped = true;
+				continue;
+			}
+			collect_leaf_partitions(pd->oids[i], skip_default, leaves, skipped);
+		}
 	}
 	else
-		count = 1;
+		*leaves = lappend_oid(*leaves, relid);
 
 	table_close(rel, AccessShareLock);
-	return count;
 }
 
 /*
@@ -538,6 +556,9 @@ kpart_report(KPartContext *cxt)
 		Oid			root;
 		int			scanned;
 		int			total;
+		List	   *all_leaves = NIL;
+		bool		default_skipped = false;
+		ListCell   *lc2;
 
 		/* Run-time pruning present => the partition key is used. */
 		if (r->runtime_pruned)
@@ -554,7 +575,23 @@ kpart_report(KPartContext *cxt)
 		if (!table_in_scope(root))
 			continue;
 
-		total = count_leaf_partitions(root);
+		/*
+		 * Leaf partitions counted, the default partitions being left out
+		 * with pg_kpart.ignore_default_partition. Only the scanned leaves
+		 * among them count.
+		 */
+		collect_leaf_partitions(root, pg_kpart_ignore_default,
+								&all_leaves, &default_skipped);
+		total = list_length(all_leaves);
+		scanned = 0;
+		foreach(lc2, r->leaves)
+		{
+			if (list_member_oid(all_leaves, lfirst_oid(lc2)))
+				scanned++;
+		}
+		list_free(all_leaves);
+		if (scanned < 2)
+			continue;
 
 		if (total >= pg_kpart_min_partitions &&
 			scan_ratio_reached(scanned, total))
@@ -563,7 +600,7 @@ kpart_report(KPartContext *cxt)
 			char	   *keydef = TextDatumGetCString(DirectFunctionCall1(pg_get_partkeydef,
 																	 ObjectIdGetDatum(root)));
 
-			if (scanned >= total)
+			if (scanned >= total && !default_skipped)
 				ereport(pg_kpart_message_level,
 						(errcode(ERRCODE_PG_KPART_VIOLATION),
 						 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
@@ -571,9 +608,20 @@ kpart_report(KPartContext *cxt)
 						 errdetail("No partition pruning is possible because the query does not restrict the partition key."),
 						 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
 								 keydef)));
+			else if (scanned >= total)
+				ereport(pg_kpart_message_level,
+						(errcode(ERRCODE_PG_KPART_VIOLATION),
+						 errmsg("query on partitioned table \"%s\" would scan all %d non-default partitions",
+								get_rel_name(root), total),
+						 errdetail("The query does not restrict the partition key enough to prune any partition other than a default partition, which is not counted with pg_kpart.ignore_default_partition."),
+						 errhint("Add a condition on the partition key %s, or set pg_kpart.enabled = off to bypass this check.",
+								 keydef)));
 			else
 				ereport(pg_kpart_message_level,
 						(errcode(ERRCODE_PG_KPART_VIOLATION),
+						 default_skipped ?
+						 errmsg("query on partitioned table \"%s\" would scan %d of its %d non-default partitions",
+								get_rel_name(root), scanned, total) :
 						 errmsg("query on partitioned table \"%s\" would scan %d of its %d partitions",
 								get_rel_name(root), scanned, total),
 						 errdetail("The query scans at least the fraction %g of the partitions set by pg_kpart.max_scan_ratio.",
@@ -1194,6 +1242,18 @@ _PG_init(void)
 							 "are reported.",
 							 &pg_kpart_max_scan_ratio,
 							 1.0, 0.0, 1.0,
+							 context,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pg_kpart.ignore_default_partition",
+							 "Do not count the default partitions.",
+							 "When on, the default partitions, with all the "
+							 "partitions below them, are left out of both the "
+							 "number of partitions scanned and the total number of "
+							 "partitions of the table.",
+							 &pg_kpart_ignore_default,
+							 false,
 							 context,
 							 0,
 							 NULL, NULL, NULL);

@@ -282,6 +282,55 @@ RESET enable_mergejoin;
 RESET pg_kpart.max_scan_ratio;
 
 -- ========================================================================
+-- pg_kpart.ignore_default_partition: do not count the default partitions
+-- ========================================================================
+CREATE TABLE dp (k int) PARTITION BY RANGE (k);
+CREATE TABLE dp_a PARTITION OF dp FOR VALUES FROM (0) TO (100);
+CREATE TABLE dp_b PARTITION OF dp FOR VALUES FROM (100) TO (200);
+CREATE TABLE dp_c PARTITION OF dp FOR VALUES FROM (200) TO (300);
+CREATE TABLE dp_def PARTITION OF dp DEFAULT;
+
+\echo 'D1: default setting'
+SHOW pg_kpart.ignore_default_partition;
+
+\echo 'D2: off, every partition but the default one  -> EXPECT OK'
+SELECT count(*) FROM dp WHERE k >= 0 AND k < 300;
+
+SET pg_kpart.ignore_default_partition = on;
+\echo 'D3: on, every partition but the default one   -> EXPECT ERROR'
+SELECT count(*) FROM dp WHERE k >= 0 AND k < 300;
+\echo 'D4: on, full scan                             -> EXPECT ERROR'
+SELECT count(*) FROM dp;
+\echo 'D5: on, 2 of the 3 non-default partitions     -> EXPECT OK'
+SELECT count(*) FROM dp WHERE k >= 100;
+\echo 'D6: on, only the default partition            -> EXPECT OK'
+SELECT count(*) FROM dp WHERE k >= 1000;
+\echo 'D7: on with max_scan_ratio 0.6, 2 of 3        -> EXPECT ERROR'
+SET pg_kpart.max_scan_ratio = 0.6;
+SELECT count(*) FROM dp WHERE k >= 100;
+RESET pg_kpart.max_scan_ratio;
+
+\echo 'D8: on, default partition itself partitioned  -> EXPECT ERROR (all 2)'
+CREATE TABLE dq (k int, s int) PARTITION BY RANGE (k);
+CREATE TABLE dq_a PARTITION OF dq FOR VALUES FROM (0) TO (100);
+CREATE TABLE dq_b PARTITION OF dq FOR VALUES FROM (100) TO (200);
+CREATE TABLE dq_def PARTITION OF dq DEFAULT PARTITION BY LIST (s);
+CREATE TABLE dq_def_1 PARTITION OF dq_def FOR VALUES IN (1);
+CREATE TABLE dq_def_2 PARTITION OF dq_def FOR VALUES IN (2);
+SELECT count(*) FROM dq WHERE k >= 0 AND k < 200;
+\echo 'D9: on, sub-level default partition          -> EXPECT ERROR (all 2)'
+CREATE TABLE dr (k int, s int) PARTITION BY RANGE (k);
+CREATE TABLE dr_a PARTITION OF dr FOR VALUES FROM (0) TO (100) PARTITION BY LIST (s);
+CREATE TABLE dr_a_1 PARTITION OF dr_a FOR VALUES IN (1);
+CREATE TABLE dr_a_def PARTITION OF dr_a DEFAULT;
+CREATE TABLE dr_b PARTITION OF dr FOR VALUES FROM (100) TO (200);
+SELECT count(*) FROM dr WHERE s = 1;
+RESET pg_kpart.ignore_default_partition;
+\echo 'D10: off, same query, 2 of 3 leaves           -> EXPECT OK'
+SELECT count(*) FROM dr WHERE s = 1;
+DROP TABLE dp, dq, dr;
+
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

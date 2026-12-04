@@ -71,6 +71,7 @@ The `CREATE EXTENSION` step is optional and may be used just to register the ext
 | GUC | Default | Description |
 |-----|---------|-------------|
 | `pg_kpart.enabled` | `on` | Master switch. |
+| `pg_kpart.ignore_default_partition` | `off` | When `on`, default partitions are not counted, neither as scanned nor in the total. See [Default partitions](#default-partitions). |
 | `pg_kpart.message_level` | `error` | `error`, `warning`, `notice`, `log`, … Use `warning` to audit before enforcing. |
 | `pg_kpart.check_mode` | `executor` | `executor`: check at executor startup, after initial partition pruning, at each execution. `planner`: check when the query is planned (behavior of version 2.0). |
 | `pg_kpart.min_partitions` | `2` | Only check tables with at least this many leaf partitions. |
@@ -163,6 +164,34 @@ executor startup (or at planning with `pg_kpart.check_mode = planner`); a
 scan of a single partition is never reported, and `pg_kpart.min_partitions`
 still applies. As for a full scan, a table whose partitions are subject to
 pruning during execution is not reported.
+
+## Default partitions
+
+A range or list partitioned table with a `DEFAULT` partition makes a
+predicate that only excludes the default partition look like a restriction
+of the partition key: it is pruned, so not every partition is scanned and
+the query is accepted, although it reads all the "real" partitions.
+
+```sql
+-- measurement has partitions for 2024, 2025, 2026 and a DEFAULT partition
+SELECT * FROM measurement WHERE logdate >= '2024-01-01' AND logdate < '2027-01-01';
+```
+
+With `pg_kpart.ignore_default_partition = on`, default partitions are left
+out of the count, both from the partitions scanned and from the total, so
+this query is reported:
+
+```
+ERROR:  query on partitioned table "measurement" would scan all 3 non-default partitions
+DETAIL:  The query does not restrict the partition key enough to prune any partition other than a default partition, which is not counted with pg_kpart.ignore_default_partition.
+```
+
+This applies to the default partition at every level of sub-partitioning; a
+default partition that is itself partitioned is left out with all the
+partitions below it. It combines with `pg_kpart.max_scan_ratio`, which is then
+applied to the non-default partitions, and `pg_kpart.min_partitions` is
+compared to the number of non-default partitions. A query that scans only a
+default partition is never reported.
 
 ## Forbidding partition creation at given hours
 
