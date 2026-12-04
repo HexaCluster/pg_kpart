@@ -167,6 +167,62 @@ DROP TABLE pw1, pw2;
 DROP FUNCTION kpart_plan_matches(text, text);
 
 -- ========================================================================
+-- Execution-time check (pg_kpart.check_mode = executor, the default):
+-- the partitions that remain after initial pruning are counted, so cached
+-- generic plans are checked at each execution with the actual parameters.
+-- ========================================================================
+\echo 'E1: default check_mode'
+SHOW pg_kpart.check_mode;
+
+SET plan_cache_mode = force_generic_plan;
+PREPARE eq(date) AS SELECT count(*) FROM measurement WHERE logdate > $1;
+
+\echo 'E2: generic plan, parameter prunes 2 of 4 leaves      -> EXPECT OK'
+EXECUTE eq(DATE '2025-12-01');
+
+\echo 'E3: generic plan, parameter matching every partition -> EXPECT ERROR'
+EXECUTE eq(DATE '1900-01-01');
+
+\echo 'E4: EXPLAIN of the same generic plan                 -> EXPECT ERROR'
+EXPLAIN (COSTS OFF) EXECUTE eq(DATE '1900-01-01');
+
+\echo 'E5: cached plan built while the check was disabled   -> EXPECT ERROR'
+SET pg_kpart.enabled = off;
+PREPARE eall AS SELECT count(*) FROM measurement;
+EXECUTE eall;
+SET pg_kpart.enabled = on;
+EXECUTE eall;
+SET plan_cache_mode = auto;
+
+\echo 'E6: run-time pruning during execution (nested loop)   -> EXPECT OK'
+CREATE INDEX ON measurement (logdate);
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SELECT count(*) FROM (VALUES (DATE '2024-03-01'), (DATE '2024-04-01')) v(d)
+  JOIN measurement m ON m.logdate = v.d;
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+
+\echo 'E7: check_mode = planner keeps the plan-time behavior'
+SET pg_kpart.check_mode = planner;
+SET plan_cache_mode = force_generic_plan;
+\echo '   generic plan with run-time pruning info -> EXPECT OK'
+EXECUTE eq(DATE '1900-01-01');
+\echo '   cached plan, not replanned              -> EXPECT OK (not checked)'
+DEALLOCATE eall;
+SET pg_kpart.enabled = off;
+PREPARE eall AS SELECT count(*) FROM measurement;
+EXECUTE eall;
+SET pg_kpart.enabled = on;
+EXECUTE eall;
+\echo '   full scan, planned now                  -> EXPECT ERROR'
+SELECT count(*) FROM measurement;
+SET plan_cache_mode = auto;
+RESET pg_kpart.check_mode;
+DEALLOCATE eq;
+DEALLOCATE eall;
+
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

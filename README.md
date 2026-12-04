@@ -7,17 +7,30 @@ conditions on the partition key.
 
 ## How it works
 
-`pg_kpart` installs a `planner_hook`. After the standard planner produces a
-plan, the whole plan tree is walked and every scan of a leaf partition is
+`pg_kpart` installs an `ExecutorStart_hook` (and a `planner_hook`, see
+`pg_kpart.check_mode`). When a query starts, after initial partition pruning,
+the whole executor tree is walked and every scan of a leaf partition is
 attributed to the partitioned table referenced in the query it comes from.
 For each referenced partitioned table:
 
-* If its partitions sit below an `Append` / `MergeAppend` that carries
-  run-time pruning info (`part_prune_info` - e.g. a parameterized predicate
-  on the partition key), the key **is** used and the query is allowed.
+* If its partitions sit below an `Append` / `MergeAppend` that still has
+  pruning to do during execution (e.g. the partition key compared to a value
+  coming from the outer side of a nested loop), the key **is** used and the
+  query is allowed.
 * Otherwise, if the number of scanned leaf partitions equals the *total*
   number of leaf partitions of the table, no pruning happened: the
   partition key was not restricted, and the configured message is raised.
+
+Because the check runs at executor startup, the partitions removed by
+initial pruning with the actual parameter values are taken into account:
+a prepared statement `WHERE logdate > $1` run with a generic plan is
+accepted when `$1` prunes some partitions and rejected when it matches all
+of them. A cached plan is checked at each execution.
+
+With `pg_kpart.check_mode = planner`, the check is done instead when the
+query is planned, on the plan tree: any run-time pruning information on an
+`Append` / `MergeAppend` is then enough for the query to be allowed, and a
+cached plan is only checked when it is (re)planned.
 
 Since the whole plan tree is walked, partitionwise join and aggregation plans
 (`enable_partitionwise_join`, `enable_partitionwise_aggregate`), where the
@@ -59,6 +72,7 @@ The `CREATE EXTENSION` step is optional and may be used just to register the ext
 |-----|---------|-------------|
 | `pg_kpart.enabled` | `on` | Master switch. |
 | `pg_kpart.message_level` | `error` | `error`, `warning`, `notice`, `log`, … Use `warning` to audit before enforcing. |
+| `pg_kpart.check_mode` | `executor` | `executor`: check at executor startup, after initial partition pruning, at each execution. `planner`: check when the query is planned (behavior of version 2.0). |
 | `pg_kpart.min_partitions` | `2` | Only check tables with at least this many leaf partitions. |
 | `pg_kpart.check_superuser` | `off` | When `off`, superusers bypass the check. |
 | `pg_kpart.blacklisted` | _(empty)_ | Comma-separated partitioned tables the check applies to, **and their sub-partitions**. When set, only these tables are checked and `pg_kpart.whitelisted` is ignored. Empty = all partitioned tables. |
@@ -162,19 +176,11 @@ is enabled, in which case only a superuser can change or clear it.
 
 ## Notes & limitations
 
-* The check is a guardrail, not a hard barrier. `pg_kpart.enabled` and
-  `pg_kpart.message_level` are `USERSET` GUCs, so any role can run
-  `SET pg_kpart.enabled = off` (or lower the message level) to bypass
-  enforcement for its own session. Treat it as protection against accidental
-  full scans, not as a security control against deliberate ones.
-* Enforcement happens at plan time, inside the planner hook. A prepared
-  statement or cached generic plan is checked only when it is actually
-  (re)planned; repeated `EXECUTE` of an already-cached full-scan plan will not
-  re-trigger the check.
 * A predicate that happens to match *all* partitions (e.g. `logdate > '1900-01-01'`)
   is treated as a full scan and rejected - it is one, in practice.
 * The check also covers `UPDATE`/`DELETE` and `EXPLAIN` (without `ANALYZE`),
-  since those go through the planner too.
+  since those go through the planner and the executor startup too.
+* In parallel queries the check is done by the leader only.
 * The check is a guardrail, not a hard barrier. `pg_kpart.enabled` and
   `pg_kpart.message_level` are `USERSET` GUCs, so any role can run
   `SET pg_kpart.enabled = off` (or lower the message level) to bypass
@@ -182,10 +188,11 @@ is enabled, in which case only a superuser can change or clear it.
   full scans, not as a security control against deliberate ones. If you want
   to disallow non superuser roles to mofidy the pg_kpart settings, enable
   `pg_kpart.nouser_change`.
-* Enforcement happens at plan time, inside the planner hook. A prepared
-  statement or cached generic plan is checked only when it is actually
-  (re)planned; repeated `EXECUTE` of an already-cached full-scan plan will not
-  re-trigger the check.
+* With `pg_kpart.check_mode = planner`, enforcement happens at plan time,
+  inside the planner hook. A prepared statement or cached generic plan is
+  checked only when it is actually (re)planned; repeated `EXECUTE` of an
+  already-cached full-scan plan will not re-trigger the check. With the
+  default `executor` mode, every execution is checked.
 * Tested on PostgreSQL >= 14.
 
 ## Authors

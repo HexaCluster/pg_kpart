@@ -255,6 +255,111 @@ SELECT k FROM pw1 WHERE k < 100 UNION ALL SELECT k FROM pw1 WHERE k >= 100;
 DROP TABLE pw1, pw2;
 DROP FUNCTION kpart_plan_matches(text, text);
 -- ========================================================================
+-- Execution-time check (pg_kpart.check_mode = executor, the default):
+-- the partitions that remain after initial pruning are counted, so cached
+-- generic plans are checked at each execution with the actual parameters.
+-- ========================================================================
+\echo 'E1: default check_mode'
+E1: default check_mode
+SHOW pg_kpart.check_mode;
+ pg_kpart.check_mode 
+---------------------
+ executor
+(1 row)
+
+SET plan_cache_mode = force_generic_plan;
+PREPARE eq(date) AS SELECT count(*) FROM measurement WHERE logdate > $1;
+\echo 'E2: generic plan, parameter prunes 2 of 4 leaves      -> EXPECT OK'
+E2: generic plan, parameter prunes 2 of 4 leaves      -> EXPECT OK
+EXECUTE eq(DATE '2025-12-01');
+ count 
+-------
+     0
+(1 row)
+
+\echo 'E3: generic plan, parameter matching every partition -> EXPECT ERROR'
+E3: generic plan, parameter matching every partition -> EXPECT ERROR
+EXECUTE eq(DATE '1900-01-01');
+ERROR:  query on partitioned table "measurement" would scan all 4 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+\echo 'E4: EXPLAIN of the same generic plan                 -> EXPECT ERROR'
+E4: EXPLAIN of the same generic plan                 -> EXPECT ERROR
+EXPLAIN (COSTS OFF) EXECUTE eq(DATE '1900-01-01');
+ERROR:  query on partitioned table "measurement" would scan all 4 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+\echo 'E5: cached plan built while the check was disabled   -> EXPECT ERROR'
+E5: cached plan built while the check was disabled   -> EXPECT ERROR
+SET pg_kpart.enabled = off;
+PREPARE eall AS SELECT count(*) FROM measurement;
+EXECUTE eall;
+ count 
+-------
+     0
+(1 row)
+
+SET pg_kpart.enabled = on;
+EXECUTE eall;
+ERROR:  query on partitioned table "measurement" would scan all 4 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+SET plan_cache_mode = auto;
+\echo 'E6: run-time pruning during execution (nested loop)   -> EXPECT OK'
+E6: run-time pruning during execution (nested loop)   -> EXPECT OK
+CREATE INDEX ON measurement (logdate);
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SELECT count(*) FROM (VALUES (DATE '2024-03-01'), (DATE '2024-04-01')) v(d)
+  JOIN measurement m ON m.logdate = v.d;
+ count 
+-------
+     0
+(1 row)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+\echo 'E7: check_mode = planner keeps the plan-time behavior'
+E7: check_mode = planner keeps the plan-time behavior
+SET pg_kpart.check_mode = planner;
+SET plan_cache_mode = force_generic_plan;
+\echo '   generic plan with run-time pruning info -> EXPECT OK'
+   generic plan with run-time pruning info -> EXPECT OK
+EXECUTE eq(DATE '1900-01-01');
+ count 
+-------
+     0
+(1 row)
+
+\echo '   cached plan, not replanned              -> EXPECT OK (not checked)'
+   cached plan, not replanned              -> EXPECT OK (not checked)
+DEALLOCATE eall;
+SET pg_kpart.enabled = off;
+PREPARE eall AS SELECT count(*) FROM measurement;
+EXECUTE eall;
+ count 
+-------
+     0
+(1 row)
+
+SET pg_kpart.enabled = on;
+EXECUTE eall;
+ count 
+-------
+     0
+(1 row)
+
+\echo '   full scan, planned now                  -> EXPECT ERROR'
+   full scan, planned now                  -> EXPECT ERROR
+SELECT count(*) FROM measurement;
+ERROR:  query on partitioned table "measurement" would scan all 4 partitions
+DETAIL:  No partition pruning is possible because the query does not restrict the partition key.
+HINT:  Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.
+SET plan_cache_mode = auto;
+RESET pg_kpart.check_mode;
+DEALLOCATE eq;
+DEALLOCATE eall;
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

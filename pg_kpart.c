@@ -4,16 +4,21 @@
  *		Reject queries that scan every partition of a partitioned table
  *		without a usable predicate on the partition key.
  *
- * The module installs a planner_hook. After the standard planner has built
- * a plan, the whole plan tree is walked and every scan of a leaf partition
+ * The check is done at executor startup (ExecutorStart_hook) by default, or
+ * when the query is planned (planner_hook) with pg_kpart.check_mode =
+ * planner. At executor startup, initial partition pruning has already been
+ * done with the actual parameter values and only the surviving child plans
+ * are initialized, so cached generic plans are checked at each execution.
+ *
+ * The executor (or plan) tree is walked and every scan of a leaf partition
  * is attributed, through the appendrel parent links kept in the
  * PlannedStmt, to the partitioned table referenced in the query it was
  * expanded from. Then, for each referenced partitioned table:
  *
- *   - If its partitions sit below an Append / MergeAppend that carries
- *     run-time pruning information (part_prune_info), the partition key
- *     *is* being used (pruning will happen at execution time, e.g. for a
- *     parameterized predicate), so the table is allowed.
+ *   - If its partitions sit below an Append / MergeAppend that still has
+ *     pruning to do during execution (executor mode), or that carries any
+ *     run-time pruning information (planner mode), the partition key *is*
+ *     being used, so the table is allowed.
  *
  *   - Otherwise, if the number of leaf partitions scanned is equal to the
  *     total number of leaf partitions of the table, then no pruning took
@@ -45,13 +50,18 @@
 #include <limits.h>
 
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/table.h"
 #include "catalog/namespace.h"
 #include "catalog/partition.h"
 #include "catalog/pg_class.h"
+#include "executor/execPartition.h"
+#include "executor/executor.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "nodes/execnodes.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/nodes.h"
 #include "nodes/parsenodes.h"
 #include "nodes/pathnodes.h"
@@ -66,6 +76,7 @@
 #include "utils/elog.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
@@ -132,6 +143,21 @@ static char *pg_kpart_blacklist = NULL;
 static char *pg_kpart_whitelist = NULL;
 static char *pg_kpart_deny_creation = NULL;
 
+/* When the check is done: at planning or at executor start. */
+typedef enum
+{
+	KPART_CHECK_PLANNER,
+	KPART_CHECK_EXECUTOR
+} KPartCheckMode;
+
+static int	pg_kpart_check_mode = KPART_CHECK_EXECUTOR;
+
+static const struct config_enum_entry check_mode_options[] = {
+	{"planner", KPART_CHECK_PLANNER, false},
+	{"executor", KPART_CHECK_EXECUTOR, false},
+	{NULL, 0, false}
+};
+
 /* Parsed windows, set by the assign hook; NULL means no restriction. */
 static KPartTimeWindows *deny_creation_windows = NULL;
 
@@ -150,6 +176,7 @@ static const struct config_enum_entry message_level_options[] = {
 /* Saved previous hooks (chaining). */
 static planner_hook_type prev_planner_hook = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
+static ExecutorStart_hook_type prev_ExecutorStart_hook = NULL;
 
 /*
  * One partitioned table as referenced in the statement (an RTE expanded by
@@ -619,6 +646,104 @@ check_planned_stmt(PlannedStmt *pstmt)
 	kpart_report(&cxt);
 }
 
+/* ---- executor-time check ----------------------------------------------- */
+
+/*
+ * Does this Append / MergeAppend state still have pruning to do during
+ * execution (e.g. a predicate on the partition key compared to a value only
+ * known while running a nested loop)? Initial pruning, done at executor
+ * startup with the values of external parameters, is already reflected in
+ * the set of child plans that were initialized.
+ */
+static bool
+planstate_has_exec_pruning(PlanState *ps)
+{
+	PartitionPruneState *prunestate = NULL;
+
+	if (IsA(ps, AppendState))
+		prunestate = ((AppendState *) ps)->as_prune_state;
+	else if (IsA(ps, MergeAppendState))
+		prunestate = ((MergeAppendState *) ps)->ms_prune_state;
+
+	return (prunestate != NULL && prunestate->do_exec_prune);
+}
+
+/*
+ * planstate_tree_walker callback: record the leaf partitions scanned. Only
+ * the child plans that survived initial pruning are initialized, so they are
+ * the only ones found here.
+ */
+static bool
+check_planstate_walker(PlanState *ps, void *context)
+{
+	KPartContext *cxt = (KPartContext *) context;
+	bool		save_pruning = cxt->under_runtime_pruning;
+
+	if (ps == NULL)
+		return false;
+
+	check_stack_depth();
+
+	kpart_record_scan(cxt, plan_scanrelid(ps->plan));
+
+	if (planstate_has_exec_pruning(ps))
+		cxt->under_runtime_pruning = true;
+
+	(void) planstate_tree_walker(ps, check_planstate_walker, context);
+
+	cxt->under_runtime_pruning = save_pruning;
+	return false;
+}
+
+/* Check an initialized executor tree. */
+static void
+check_query_desc(QueryDesc *queryDesc)
+{
+	KPartContext cxt;
+	MemoryContext tmpcxt;
+	MemoryContext oldcxt;
+
+	/* Use a short-lived context: this runs at every execution. */
+	tmpcxt = AllocSetContextCreate(CurrentMemoryContext,
+								   "pg_kpart check",
+								   ALLOCSET_SMALL_SIZES);
+	oldcxt = MemoryContextSwitchTo(tmpcxt);
+
+	if (kpart_init_context(&cxt, queryDesc->plannedstmt))
+	{
+		(void) check_planstate_walker(queryDesc->planstate, &cxt);
+		kpart_report(&cxt);
+	}
+
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(tmpcxt);
+}
+
+/* Should the check be applied to the current statement? */
+static bool
+kpart_check_wanted(KPartCheckMode mode)
+{
+	return (pg_kpart_enabled &&
+			pg_kpart_check_mode == mode &&
+			(pg_kpart_check_superuser || !superuser()));
+}
+
+static void
+pg_kpart_ExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+	if (prev_ExecutorStart_hook)
+		prev_ExecutorStart_hook(queryDesc, eflags);
+	else
+		standard_ExecutorStart(queryDesc, eflags);
+
+	/* Parallel workers run a copy of a plan already checked by the leader. */
+	if (queryDesc->planstate != NULL &&
+		queryDesc->plannedstmt->commandType != CMD_UTILITY &&
+		!IsParallelWorker() &&
+		kpart_check_wanted(KPART_CHECK_EXECUTOR))
+		check_query_desc(queryDesc);
+}
+
 /* ---- planner hook ------------------------------------------------------- */
 
 static PlannedStmt *
@@ -646,10 +771,9 @@ pg_kpart_planner(Query *parse, const char *query_string, int cursorOptions,
 #endif
 								  );
 
-	if (pg_kpart_enabled &&
-		result != NULL &&
+	if (result != NULL &&
 		result->commandType != CMD_UTILITY &&
-		(pg_kpart_check_superuser || !superuser()))
+		kpart_check_wanted(KPART_CHECK_PLANNER))
 	{
 		check_planned_stmt(result);
 	}
@@ -1037,6 +1161,18 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
+	DefineCustomEnumVariable("pg_kpart.check_mode",
+							 "When the partition-key check is done.",
+							 "planner: when the query is planned; executor: at "
+							 "executor startup, after initial partition pruning, "
+							 "so at each execution of a cached plan.",
+							 &pg_kpart_check_mode,
+							 KPART_CHECK_EXECUTOR,
+							 check_mode_options,
+							 context,
+							 0,
+							 NULL, NULL, NULL);
+
 	DefineCustomStringVariable("pg_kpart.blacklisted",
 							   "Comma-separated partitioned tables the check "
 							   "applies to (sub-partitions included).",
@@ -1087,6 +1223,9 @@ _PG_init(void)
 
 	prev_ProcessUtility_hook = ProcessUtility_hook;
 	ProcessUtility_hook = pg_kpart_ProcessUtility;
+
+	prev_ExecutorStart_hook = ExecutorStart_hook;
+	ExecutorStart_hook = pg_kpart_ExecutorStart;
 }
 
 void
@@ -1094,5 +1233,6 @@ _PG_fini(void)
 {
 	planner_hook = prev_planner_hook;
 	ProcessUtility_hook = prev_ProcessUtility_hook;
+	ExecutorStart_hook = prev_ExecutorStart_hook;
 }
 
