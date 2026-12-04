@@ -104,6 +104,69 @@ SELECT * FROM acct WHERE region = 'na';
 SELECT count(*) FROM acct;
 
 -- ========================================================================
+-- Partitionwise join / aggregation: the partition scans are not direct
+-- children of the Append but sit below a Join or an Agg node.
+-- ========================================================================
+CREATE TABLE pw1 (k int, v int) PARTITION BY RANGE (k);
+CREATE TABLE pw1_a PARTITION OF pw1 FOR VALUES FROM (0) TO (100);
+CREATE TABLE pw1_b PARTITION OF pw1 FOR VALUES FROM (100) TO (200);
+CREATE TABLE pw1_c PARTITION OF pw1 FOR VALUES FROM (200) TO (300);
+CREATE TABLE pw2 (k int, w int) PARTITION BY RANGE (k);
+CREATE TABLE pw2_a PARTITION OF pw2 FOR VALUES FROM (0) TO (100);
+CREATE TABLE pw2_b PARTITION OF pw2 FOR VALUES FROM (100) TO (200);
+CREATE TABLE pw2_c PARTITION OF pw2 FOR VALUES FROM (200) TO (300);
+
+-- Check the plan shape with the check disabled, so that the test does not
+-- pass by accident if the planner stops choosing a partitionwise plan.
+CREATE FUNCTION kpart_plan_matches(q text, pattern text) RETURNS boolean
+LANGUAGE plpgsql AS $$
+DECLARE
+  l text;
+  p text := '';
+BEGIN
+  PERFORM set_config('pg_kpart.enabled', 'off', true);
+  FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+    p := p || l || E'\n';
+  END LOOP;
+  PERFORM set_config('pg_kpart.enabled', 'on', true);
+  RETURN p ~ pattern;
+END $$;
+
+SET enable_partitionwise_join = on;
+SET enable_partitionwise_aggregate = on;
+
+\echo 'PW1: partitionwise aggregate, no key predicate -> EXPECT ERROR'
+SELECT kpart_plan_matches('SELECT k, count(*) FROM pw1 GROUP BY k',
+                          'Append\s+->\s+(Hash|Group)?Aggregate') AS partitionwise;
+SELECT k, count(*) FROM pw1 GROUP BY k;
+
+\echo 'PW2: partitionwise aggregate, key restricted   -> EXPECT OK'
+SELECT k, count(*) FROM pw1 WHERE k < 200 GROUP BY k;
+
+\echo 'PW3: partitionwise join, no key predicate      -> EXPECT ERROR'
+SELECT kpart_plan_matches('SELECT * FROM pw1 JOIN pw2 USING (k)',
+                          'Append\s+->\s+(Hash|Merge|Nested Loop)') AS partitionwise;
+SELECT * FROM pw1 JOIN pw2 USING (k);
+
+\echo 'PW4: partitionwise join, key restricted        -> EXPECT OK'
+SELECT * FROM pw1 JOIN pw2 USING (k) WHERE pw1.k < 200 AND pw2.k < 200;
+
+RESET enable_partitionwise_join;
+RESET enable_partitionwise_aggregate;
+
+\echo 'PW5: self-join, each side pruned to a different subset -> EXPECT OK'
+SELECT * FROM pw1 a, pw1 b WHERE a.k < 100 AND b.k >= 100 AND a.v = b.v;
+
+\echo 'PW6: self-join, one side not restricted          -> EXPECT ERROR'
+SELECT * FROM pw1 a, pw1 b WHERE a.k < 100 AND a.v = b.v;
+
+\echo 'PW7: UNION ALL of two pruned scans of the same table -> EXPECT OK'
+SELECT k FROM pw1 WHERE k < 100 UNION ALL SELECT k FROM pw1 WHERE k >= 100;
+
+DROP TABLE pw1, pw2;
+DROP FUNCTION kpart_plan_matches(text, text);
+
+-- ========================================================================
 -- Modes
 -- ========================================================================
 \echo 'M1: warning mode -> WARNING, query proceeds'

@@ -5,22 +5,28 @@
  *		without a usable predicate on the partition key.
  *
  * The module installs a planner_hook. After the standard planner has built
- * a plan, the resulting plan tree is walked. Every Append / MergeAppend that
- * sits on top of a partition hierarchy is examined:
+ * a plan, the whole plan tree is walked and every scan of a leaf partition
+ * is attributed, through the appendrel parent links kept in the
+ * PlannedStmt, to the partitioned table referenced in the query it was
+ * expanded from. Then, for each referenced partitioned table:
  *
- *   - If the node carries run-time pruning information (part_prune_info),
- *     the partition key *is* being used (pruning will happen at execution
- *     time, e.g. for a parameterized predicate), so the node is allowed.
+ *   - If its partitions sit below an Append / MergeAppend that carries
+ *     run-time pruning information (part_prune_info), the partition key
+ *     *is* being used (pruning will happen at execution time, e.g. for a
+ *     parameterized predicate), so the table is allowed.
  *
- *   - Otherwise, if the number of leaf partitions that survived planning is
- *     equal to the total number of leaf partitions of the queried
- *     partitioned table, then no pruning took place: the query did not
- *     restrict the partition key and would scan every partition. This is
- *     reported at the configured message level (ERROR by default).
+ *   - Otherwise, if the number of leaf partitions scanned is equal to the
+ *     total number of leaf partitions of the table, then no pruning took
+ *     place: the query did not restrict the partition key and would scan
+ *     every partition. This is reported at the configured message level
+ *     (ERROR by default).
  *
  * A predicate that only prunes *some* partitions (e.g. a range on the
  * partition key spanning a few partitions) leaves fewer leaves than the
- * total, so it is accepted.
+ * total, so it is accepted. Walking the whole tree, and not only the direct
+ * children of Append nodes, also catches the partitionwise join and
+ * aggregation plans, where the partition scans sit below a Join or an Agg
+ * child of the Append.
  *
  * The module also installs a ProcessUtility_hook that can forbid the
  * creation of new partitions (CREATE TABLE ... PARTITION OF and
@@ -48,6 +54,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodes.h"
 #include "nodes/parsenodes.h"
+#include "nodes/pathnodes.h"
 #include "nodes/pg_list.h"
 #include "nodes/plannodes.h"
 #include "optimizer/planner.h"
@@ -144,33 +151,32 @@ static const struct config_enum_entry message_level_options[] = {
 static planner_hook_type prev_planner_hook = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
 
+/*
+ * One partitioned table as referenced in the statement (an RTE expanded by
+ * the planner into its partitions), with the leaf partitions found scanned
+ * below it.
+ */
+typedef struct KPartRoot
+{
+	Index		rti;			/* RT index of the referenced partitioned table */
+	List	   *leaves;			/* OIDs of the distinct leaf partitions scanned */
+	bool		runtime_pruned;	/* leaves are subject to run-time pruning */
+} KPartRoot;
+
 /* Walk context threaded through the recursion. */
 typedef struct KPartContext
 {
-	PlannedStmt *pstmt;
-	List	   *part_relids;	/* relids of partitioned-table RTEs in stmt */
+	List	   *rtable;			/* range table of the statement */
+	Index	   *parent;			/* parent[rti]: RT index of append parent, or 0 */
+	int			nrtes;			/* length of rtable */
+	List	   *roots;			/* KPartRoot entries, one per referenced table */
+	bool		under_runtime_pruning;	/* inside an Append doing run-time pruning */
 } KPartContext;
 
 void		_PG_init(void);
 void		_PG_fini(void);
 
 /* ---- helpers ------------------------------------------------------------ */
-
-/* Is this relation a partition (i.e. relispartition is true)? */
-static bool
-rel_is_partition(Oid relid)
-{
-	HeapTuple	tp;
-	bool		result = false;
-
-	tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	if (HeapTupleIsValid(tp))
-	{
-		result = ((Form_pg_class) GETSTRUCT(tp))->relispartition;
-		ReleaseSysCache(tp);
-	}
-	return result;
-}
 
 /* Recursively count the leaf partitions below relid. */
 static int
@@ -199,31 +205,6 @@ count_leaf_partitions(Oid relid)
 
 	table_close(rel, AccessShareLock);
 	return count;
-}
-
-/*
- * Given a leaf partition, return the highest ancestor that actually appears
- * as a partitioned-table RTE in this statement. That is the partitioned
- * table the user referenced (which may be the top root or an intermediate
- * partitioned table when sub-partitioning is queried directly).
- */
-static Oid
-relevant_root(Oid leaf, List *part_relids)
-{
-	List	   *ancestors = get_partition_ancestors(leaf);
-	ListCell   *lc;
-	Oid			root = InvalidOid;
-
-	/* ancestors are ordered immediate-parent first, top root last */
-	foreach(lc, ancestors)
-	{
-		Oid			anc = lfirst_oid(lc);
-
-		if (list_member_oid(part_relids, anc))
-			root = anc;			/* keep the last (highest) match */
-	}
-	list_free(ancestors);
-	return root;
 }
 
 /*
@@ -379,157 +360,248 @@ plan_scanrelid(Plan *plan)
 }
 
 /*
- * Inspect the children of one Append / MergeAppend. If run-time pruning is in
- * play (the caller resolves this in a version-aware way), the partition key is
- * used and the node is fine.
+ * Return the RT index of the partitioned table, as referenced in the
+ * statement, that the relation at rti was expanded from, or 0 if rti is not
+ * a partition reached through such an expansion. The appendrel parent links
+ * are climbed as long as the parent is a partitioned table, so with
+ * sub-partitioning the outermost referenced partitioned table is returned:
+ * the top partitioned table when it is queried, or the intermediate
+ * partitioned table when a sub-partition is queried directly.
  */
-static void
-check_append_children(List *subplans, bool has_runtime_pruning,
-					   KPartContext *cxt)
+static Index
+kpart_top_parent(KPartContext *cxt, Index rti)
 {
-	ListCell   *lc;
-	int			scanned = 0;
-	Oid			leaf = InvalidOid;
-	Oid			root;
-	int			total;
+	Index		top = 0;
 
-	/* Run-time pruning present => the partition key is used. */
-	if (has_runtime_pruning)
-		return;
-
-	foreach(lc, subplans)
+	while (rti > 0 && rti <= (Index) cxt->nrtes && cxt->parent[rti] != 0)
 	{
-		Plan	   *child = (Plan *) lfirst(lc);
-		Index		scanrelid = plan_scanrelid(child);
+		Index		p = cxt->parent[rti];
+		RangeTblEntry *prte = rt_fetch(p, cxt->rtable);
 
-		if (scanrelid > 0)
-		{
-			RangeTblEntry *rte = rt_fetch(scanrelid, cxt->pstmt->rtable);
-
-			if (rte->rtekind == RTE_RELATION &&
-				OidIsValid(rte->relid) &&
-				rel_is_partition(rte->relid))
-			{
-				scanned++;
-				if (!OidIsValid(leaf))
-					leaf = rte->relid;
-			}
-		}
+		if (prte->rtekind != RTE_RELATION ||
+			prte->relkind != RELKIND_PARTITIONED_TABLE)
+			break;				/* e.g. a flattened UNION ALL subquery */
+		top = p;
+		rti = p;
 	}
-
-	/* Nothing to prune if we only touch one (or zero) partitions. */
-	if (scanned < 2 || !OidIsValid(leaf))
-		return;
-
-	root = relevant_root(leaf, cxt->part_relids);
-	if (!OidIsValid(root))
-		return;					/* could not anchor; stay silent */
-
-	/* Honour the blacklist / whitelist scoping. */
-	if (!table_in_scope(root))
-		return;
-
-	total = count_leaf_partitions(root);
-
-	if (total >= pg_kpart_min_partitions && scanned >= total)
-		ereport(pg_kpart_message_level,
-				(errcode(ERRCODE_PG_KPART_VIOLATION),
-				 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
-						get_rel_name(root), total),
-				 errdetail("No partition pruning is possible because the query does not restrict the partition key."),
-				 errhint("Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.")));
+	return top;
 }
 
-/* Recursively walk a plan subtree. */
+/* Find or create the KPartRoot entry for RT index rti. */
+static KPartRoot *
+kpart_get_root(KPartContext *cxt, Index rti)
+{
+	ListCell   *lc;
+	KPartRoot  *r;
+
+	foreach(lc, cxt->roots)
+	{
+		r = (KPartRoot *) lfirst(lc);
+		if (r->rti == rti)
+			return r;
+	}
+	r = (KPartRoot *) palloc0(sizeof(KPartRoot));
+	r->rti = rti;
+	cxt->roots = lappend(cxt->roots, r);
+	return r;
+}
+
+/*
+ * Record that the relation at scanrelid is scanned. Only partitions reached
+ * through the expansion of a partitioned table are of interest.
+ */
+static void
+kpart_record_scan(KPartContext *cxt, Index scanrelid)
+{
+	RangeTblEntry *rte;
+	Index		top;
+	KPartRoot  *r;
+
+	if (scanrelid == 0 || scanrelid > (Index) cxt->nrtes)
+		return;
+	rte = rt_fetch(scanrelid, cxt->rtable);
+	if (rte->rtekind != RTE_RELATION || !OidIsValid(rte->relid))
+		return;
+
+	top = kpart_top_parent(cxt, scanrelid);
+	if (top == 0)
+		return;
+
+	r = kpart_get_root(cxt, top);
+	if (cxt->under_runtime_pruning)
+		r->runtime_pruned = true;
+	else
+		r->leaves = list_append_unique_oid(r->leaves, rte->relid);
+}
+
+/*
+ * Set up the walk context for a statement. Returns false when the statement
+ * does not reference any partitioned table, in which case there is nothing
+ * to check.
+ */
+static bool
+kpart_init_context(KPartContext *cxt, PlannedStmt *pstmt)
+{
+	ListCell   *lc;
+	bool		found = false;
+
+	memset(cxt, 0, sizeof(KPartContext));
+
+	/* Fast pre-check: is any partitioned table referenced at all? */
+	foreach(lc, pstmt->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+
+		if (rte->rtekind == RTE_RELATION &&
+			rte->relkind == RELKIND_PARTITIONED_TABLE)
+		{
+			found = true;
+			break;
+		}
+	}
+	if (!found)
+		return false;
+
+	cxt->rtable = pstmt->rtable;
+	cxt->nrtes = list_length(pstmt->rtable);
+	cxt->parent = (Index *) palloc0((cxt->nrtes + 1) * sizeof(Index));
+
+	/* Child -> parent links of the expanded partition hierarchies. */
+	foreach(lc, pstmt->appendRelations)
+	{
+		AppendRelInfo *appinfo = lfirst_node(AppendRelInfo, lc);
+
+		if (appinfo->child_relid > 0 &&
+			appinfo->child_relid <= (Index) cxt->nrtes)
+			cxt->parent[appinfo->child_relid] = appinfo->parent_relid;
+	}
+
+	return true;
+}
+
+/*
+ * Report every referenced partitioned table whose leaf partitions are all
+ * scanned, without run-time pruning.
+ */
+static void
+kpart_report(KPartContext *cxt)
+{
+	ListCell   *lc;
+
+	foreach(lc, cxt->roots)
+	{
+		KPartRoot  *r = (KPartRoot *) lfirst(lc);
+		Oid			root;
+		int			scanned;
+		int			total;
+
+		/* Run-time pruning present => the partition key is used. */
+		if (r->runtime_pruned)
+			continue;
+
+		/* Nothing to prune if we only touch one (or zero) partitions. */
+		scanned = list_length(r->leaves);
+		if (scanned < 2)
+			continue;
+
+		root = rt_fetch(r->rti, cxt->rtable)->relid;
+
+		/* Honour the blacklist / whitelist scoping. */
+		if (!table_in_scope(root))
+			continue;
+
+		total = count_leaf_partitions(root);
+
+		if (total >= pg_kpart_min_partitions && scanned >= total)
+			ereport(pg_kpart_message_level,
+					(errcode(ERRCODE_PG_KPART_VIOLATION),
+					 errmsg("query on partitioned table \"%s\" would scan all %d partitions",
+							get_rel_name(root), total),
+					 errdetail("No partition pruning is possible because the query does not restrict the partition key."),
+					 errhint("Add a condition on the partition key, or set pg_kpart.enabled = off to bypass this check.")));
+	}
+}
+
+/* Does this Append / MergeAppend plan node carry run-time pruning info? */
+static bool
+plan_has_runtime_pruning(Plan *plan)
+{
+	if (IsA(plan, Append))
+#if PG_VERSION_NUM >= 180000
+		return ((Append *) plan)->part_prune_index >= 0;
+#else
+		return ((Append *) plan)->part_prune_info != NULL;
+#endif
+	if (IsA(plan, MergeAppend))
+#if PG_VERSION_NUM >= 180000
+		return ((MergeAppend *) plan)->part_prune_index >= 0;
+#else
+		return ((MergeAppend *) plan)->part_prune_info != NULL;
+#endif
+	return false;
+}
+
+static void check_plan_list(List *plans, KPartContext *cxt);
+
+/*
+ * Recursively walk a plan subtree, recording every leaf partition scan. The
+ * whole tree is walked, not only the direct children of Append nodes: with
+ * partitionwise join or aggregation (or a Sort below a MergeAppend), the
+ * partition scans sit below a Join, Agg, Sort, ... child of the Append.
+ */
 static void
 check_plan(Plan *plan, KPartContext *cxt)
 {
+	bool		save_pruning = cxt->under_runtime_pruning;
+
 	if (plan == NULL)
 		return;
+
+	check_stack_depth();
+
+	kpart_record_scan(cxt, plan_scanrelid(plan));
+
+	if (plan_has_runtime_pruning(plan))
+		cxt->under_runtime_pruning = true;
 
 	switch (nodeTag(plan))
 	{
 		case T_Append:
-			{
-				Append	   *a = (Append *) plan;
-				bool		prune;
-
-#if PG_VERSION_NUM >= 180000
-				prune = (a->part_prune_index >= 0);
-#else
-				prune = (a->part_prune_info != NULL);
-#endif
-				check_append_children(a->appendplans, prune, cxt);
-			}
+			check_plan_list(((Append *) plan)->appendplans, cxt);
 			break;
 		case T_MergeAppend:
-			{
-				MergeAppend *m = (MergeAppend *) plan;
-				bool		prune;
-
-#if PG_VERSION_NUM >= 180000
-				prune = (m->part_prune_index >= 0);
-#else
-				prune = (m->part_prune_info != NULL);
-#endif
-				check_append_children(m->mergeplans, prune, cxt);
-			}
+			check_plan_list(((MergeAppend *) plan)->mergeplans, cxt);
 			break;
 		case T_SubqueryScan:
 			check_plan(((SubqueryScan *) plan)->subplan, cxt);
 			break;
+		case T_CustomScan:
+			check_plan_list(((CustomScan *) plan)->custom_plans, cxt);
+			break;
 		case T_BitmapAnd:
-			{
-				ListCell   *lc;
-
-				foreach(lc, ((BitmapAnd *) plan)->bitmapplans)
-					check_plan((Plan *) lfirst(lc), cxt);
-			}
+			check_plan_list(((BitmapAnd *) plan)->bitmapplans, cxt);
 			break;
 		case T_BitmapOr:
-			{
-				ListCell   *lc;
-
-				foreach(lc, ((BitmapOr *) plan)->bitmapplans)
-					check_plan((Plan *) lfirst(lc), cxt);
-			}
+			check_plan_list(((BitmapOr *) plan)->bitmapplans, cxt);
 			break;
-#if PG_VERSION_NUM < 140000
-		case T_ModifyTable:
-			{
-				ListCell   *lc;
-
-				foreach(lc, ((ModifyTable *) plan)->plans)
-					check_plan((Plan *) lfirst(lc), cxt);
-			}
-			break;
-#endif
 		default:
 			break;
 	}
 
-	/*
-	 * Recurse into Append/MergeAppend children (harmless: they are leaf
-	 * scans) and into the generic left/right subtrees. From PG14 on a
-	 * ModifyTable's source plan is reachable via outerPlan (lefttree).
-	 */
-	if (IsA(plan, Append))
-	{
-		ListCell   *lc;
-
-		foreach(lc, ((Append *) plan)->appendplans)
-			check_plan((Plan *) lfirst(lc), cxt);
-	}
-	else if (IsA(plan, MergeAppend))
-	{
-		ListCell   *lc;
-
-		foreach(lc, ((MergeAppend *) plan)->mergeplans)
-			check_plan((Plan *) lfirst(lc), cxt);
-	}
-
+	/* From PG14 on a ModifyTable's source plan is reachable via lefttree. */
 	check_plan(plan->lefttree, cxt);
 	check_plan(plan->righttree, cxt);
+
+	cxt->under_runtime_pruning = save_pruning;
+}
+
+static void
+check_plan_list(List *plans, KPartContext *cxt)
+{
+	ListCell   *lc;
+
+	foreach(lc, plans)
+		check_plan((Plan *) lfirst(lc), cxt);
 }
 
 /* Top-level entry: build context and walk the whole PlannedStmt. */
@@ -537,31 +609,14 @@ static void
 check_planned_stmt(PlannedStmt *pstmt)
 {
 	KPartContext cxt;
-	ListCell   *lc;
 
-	cxt.pstmt = pstmt;
-	cxt.part_relids = NIL;
-
-	/* Collect partitioned-table relids; also acts as a fast pre-check. */
-	foreach(lc, pstmt->rtable)
-	{
-		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
-
-		if (rte->rtekind == RTE_RELATION &&
-			rte->relkind == RELKIND_PARTITIONED_TABLE &&
-			OidIsValid(rte->relid))
-			cxt.part_relids = lappend_oid(cxt.part_relids, rte->relid);
-	}
-
-	if (cxt.part_relids == NIL)
+	if (!kpart_init_context(&cxt, pstmt))
 		return;
 
 	check_plan(pstmt->planTree, &cxt);
+	check_plan_list(pstmt->subplans, &cxt);
 
-	foreach(lc, pstmt->subplans)
-		check_plan((Plan *) lfirst(lc), &cxt);
-
-	list_free(cxt.part_relids);
+	kpart_report(&cxt);
 }
 
 /* ---- planner hook ------------------------------------------------------- */

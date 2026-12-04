@@ -8,15 +8,22 @@ conditions on the partition key.
 ## How it works
 
 `pg_kpart` installs a `planner_hook`. After the standard planner produces a
-plan, the plan tree is walked. For each `Append` / `MergeAppend` sitting on a
-partition hierarchy:
+plan, the whole plan tree is walked and every scan of a leaf partition is
+attributed to the partitioned table referenced in the query it comes from.
+For each referenced partitioned table:
 
-* If the node carries run-time pruning info (`part_prune_info` - e.g. a
-  parameterized predicate on the partition key), the key **is** used and the
-  query is allowed.
-* Otherwise, if the number of surviving leaf partitions equals the *total*
-  number of leaf partitions of the queried table, no pruning happened: the
+* If its partitions sit below an `Append` / `MergeAppend` that carries
+  run-time pruning info (`part_prune_info` - e.g. a parameterized predicate
+  on the partition key), the key **is** used and the query is allowed.
+* Otherwise, if the number of scanned leaf partitions equals the *total*
+  number of leaf partitions of the table, no pruning happened: the
   partition key was not restricted, and the configured message is raised.
+
+Since the whole plan tree is walked, partitionwise join and aggregation plans
+(`enable_partitionwise_join`, `enable_partitionwise_aggregate`), where the
+partition scans sit below a join or an aggregate, are checked too. Each
+reference to a partitioned table is checked on its own: in a self-join, both
+sides must restrict the partition key.
 
 A predicate that prunes only *some* partitions (e.g. a range on the key
 spanning a few partitions) leaves fewer leaves than the total and is accepted.
