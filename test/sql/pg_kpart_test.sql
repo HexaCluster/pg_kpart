@@ -603,6 +603,46 @@ SET pg_kpart.check_superuser = off;
 CREATE TABLE tw_2026 PARTITION OF tw FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
 SET pg_kpart.check_superuser = on;
 
+\echo 'T6b: soft mode, inside the window -> EXPECT NOTICE, DDL done with a bounded lock_timeout'
+CREATE TABLE tws (d date) PARTITION BY RANGE (d);
+CREATE TABLE tws_2025 (d date);
+CREATE TABLE tws_2027 (d date);
+-- Show lock_timeout as seen while the DDL runs
+CREATE FUNCTION kp_show_lock_timeout() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE NOTICE 'lock_timeout during the DDL: %', current_setting('lock_timeout');
+END $$;
+CREATE EVENT TRIGGER kp_show_lock_timeout ON ddl_command_end
+  WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE') EXECUTE FUNCTION kp_show_lock_timeout();
+SET pg_kpart.deny_partition_creation_lock_timeout = '250ms';
+CREATE TABLE tws_2026 PARTITION OF tws FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+SHOW lock_timeout;
+\echo '   a lower lock_timeout already set is kept'
+SET lock_timeout = '100ms';
+ALTER TABLE tws ATTACH PARTITION tws_2025 FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+SHOW lock_timeout;
+\echo '   a higher lock_timeout is lowered for the statement only'
+SET lock_timeout = '10s';
+CREATE TABLE tws_2024 PARTITION OF tws FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+SHOW lock_timeout;
+RESET lock_timeout;
+\echo '   restored when the DDL fails (overlapping bounds), also in a sub-transaction'
+DO $$
+BEGIN
+  EXECUTE 'ALTER TABLE tws ATTACH PARTITION tws_2027 FOR VALUES FROM (''2026-06-01'') TO (''2027-06-01'')';
+EXCEPTION WHEN invalid_object_definition THEN
+  RAISE NOTICE 'attach failed, lock_timeout is now %', current_setting('lock_timeout');
+END $$;
+SHOW lock_timeout;
+\echo '   non-partition DDL is not affected'
+CREATE TABLE tws_plain (d date);
+DROP EVENT TRIGGER kp_show_lock_timeout;
+DROP FUNCTION kp_show_lock_timeout();
+RESET pg_kpart.deny_partition_creation_lock_timeout;
+\echo '   soft mode off -> EXPECT ERROR again'
+ALTER TABLE tws ATTACH PARTITION tws_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
+DROP TABLE tws, tws_2027, tws_plain;
+
 \echo 'T7: current time outside the window -> EXPECT OK'
 SELECT set_config('pg_kpart.deny_partition_creation',
        to_char((now() AT TIME ZONE current_setting('log_timezone')) + interval '1 hour', 'HH24:MI')

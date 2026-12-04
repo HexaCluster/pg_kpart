@@ -87,6 +87,7 @@ installation is upgraded with `ALTER EXTENSION pg_kpart UPDATE TO '2.1';`.
 | `pg_kpart.whitelisted` | _(empty)_ | Comma-separated partitioned tables exempt from the check, **and their sub-partitions**. Ignored when `pg_kpart.blacklisted` is set. |
 | `pg_kpart.nouser_change` | `off` | When `on`, disallow non superuser roles to mofidy the settings of the pg_kpart extension. |
 | `pg_kpart.deny_partition_creation` | _(empty)_ | Comma-separated time-of-day windows (`HH:MM[:SS]-HH:MM[:SS]`) during which creating a partition is forbidden. Empty = no restriction. See [Forbidding partition creation at given hours](#forbidding-partition-creation-at-given-hours). |
+| `pg_kpart.deny_partition_creation_lock_timeout` | `0` | Soft mode for the windows: when greater than 0, a partition creation inside a window is allowed with a `NOTICE`, and `lock_timeout` is limited to this value (in ms by default, units accepted) for the statement. `0` = reject. See [Soft mode](#soft-mode-bounded-lock-waits-instead-of-rejection). |
 
 Names may be schema-qualified (`schema.table`); unqualified names are resolved
 through the current `search_path`. Listing a partitioned table also covers any
@@ -244,6 +245,38 @@ HINT:  Retry outside of the forbidden time window.
 
 Like the other settings, the GUC is `USERSET` unless `pg_kpart.nouser_change`
 is enabled, in which case only a superuser can change or clear it.
+
+### Soft mode: bounded lock waits instead of rejection
+
+What hurts during busy hours is less the partition creation itself than
+its lock request on the parent table: while it waits behind a long query,
+every new query on the table queues behind it. With
+`pg_kpart.deny_partition_creation_lock_timeout`, a partition creation
+inside a window is no longer rejected, but it may only wait that long for
+its locks:
+
+```sql
+ALTER SYSTEM SET pg_kpart.deny_partition_creation = '08:00-20:00';
+ALTER SYSTEM SET pg_kpart.deny_partition_creation_lock_timeout = '500ms';
+SELECT pg_reload_conf();
+```
+
+```
+NOTICE:  creating partition "m_2027" of table "measurement" during a restricted time window
+DETAIL:  Partition creation is restricted between 08:00 and 20:00 by pg_kpart.deny_partition_creation; current time is 10:42:07 in time zone "Europe/Paris". Lock waits are limited to 500 ms by pg_kpart.deny_partition_creation_lock_timeout.
+```
+
+If the locks cannot be obtained in time, the statement fails with the
+usual `canceling statement due to lock timeout` error (SQLSTATE `55P03`)
+and can be retried, by pg_partman's next run for example.
+
+* `lock_timeout` is limited for the duration of the statement only, then
+  restored, also when the statement fails. A lower `lock_timeout` already
+  in effect is kept.
+* It applies to every lock the statement waits for, not only the one on the
+  parent table.
+* Outside the windows, nothing changes; with `0` (the default), statements
+  inside a window are rejected as described above.
 
 ## Exemptions
 

@@ -74,6 +74,7 @@
 #include "parser/parsetree.h"
 #include "partitioning/partbounds.h"
 #include "partitioning/partdesc.h"
+#include "storage/proc.h"
 #include "pgtime.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
@@ -153,6 +154,7 @@ static int  pg_kpart_explain_message_level = WARNING;
 static char *pg_kpart_blacklist = NULL;
 static char *pg_kpart_whitelist = NULL;
 static char *pg_kpart_deny_creation = NULL;
+static int	pg_kpart_deny_lock_timeout = 0;
 static char *pg_kpart_exempt_roles = NULL;
 static char *pg_kpart_exempt_applications = NULL;
 
@@ -1338,11 +1340,14 @@ rangevar_display_name(const RangeVar *rv)
 }
 
 /*
- * Raise an error if parsetree creates a new partition (CREATE [FOREIGN] TABLE
+ * Check whether parsetree creates a new partition (CREATE [FOREIGN] TABLE
  * ... PARTITION OF, or ALTER TABLE ... ATTACH PARTITION) while the current
- * time falls inside a forbidden window.
+ * time falls inside a forbidden window. If so, raise an error, or, when
+ * pg_kpart.deny_partition_creation_lock_timeout is set (soft mode), emit a
+ * NOTICE and return true: the caller then bounds the lock waits of the
+ * statement. Return false when the statement is not restricted.
  */
-static void
+static bool
 check_partition_creation(Node *parsetree)
 {
 	RangeVar   *part = NULL;
@@ -1402,14 +1407,28 @@ check_partition_creation(Node *parsetree)
 	}
 
 	if (part == NULL)
-		return;
+		return false;
 
 	if (!in_deny_creation_window(&hit, &now_secs))
-		return;
+		return false;
 
 	format_time_of_day(hit->start, sbuf, sizeof(sbuf));
 	format_time_of_day(hit->end, ebuf, sizeof(ebuf));
 	format_time_of_day(now_secs, nbuf, sizeof(nbuf));
+
+	if (pg_kpart_deny_lock_timeout > 0)
+	{
+		ereport(NOTICE,
+				(attach ?
+				 errmsg("attaching partition \"%s\" to table \"%s\" during a restricted time window",
+						rangevar_display_name(part), rangevar_display_name(parent)) :
+				 errmsg("creating partition \"%s\" of table \"%s\" during a restricted time window",
+						rangevar_display_name(part), rangevar_display_name(parent)),
+				 errdetail("Partition creation is restricted between %s and %s by pg_kpart.deny_partition_creation; current time is %s in time zone \"%s\". Lock waits are limited to %d ms by pg_kpart.deny_partition_creation_lock_timeout.",
+						   sbuf, ebuf, nbuf, pg_get_timezone_name(log_timezone),
+						   pg_kpart_deny_lock_timeout)));
+		return true;
+	}
 
 	ereport(ERROR,
 			(errcode(ERRCODE_PG_KPART_CREATION_DENIED),
@@ -1421,6 +1440,31 @@ check_partition_creation(Node *parsetree)
 			 errdetail("Partition creation is forbidden between %s and %s by pg_kpart.deny_partition_creation; current time is %s in time zone \"%s\".",
 					   sbuf, ebuf, nbuf, pg_get_timezone_name(log_timezone)),
 			 errhint("Retry outside of the forbidden time window.")));
+	return false;				/* keep compiler quiet */
+}
+
+/*
+ * Soft mode: limit lock_timeout to pg_kpart.deny_partition_creation_lock_timeout
+ * for the statement, unless a lower lock_timeout is already in effect. The
+ * setting is saved in a new GUC nest level; returns that level, to be
+ * passed to AtEOXact_GUC() once the statement is done, or -1 when nothing
+ * was changed. On error, transaction (or subtransaction) abort restores it.
+ */
+static int
+limit_lock_timeout(void)
+{
+	int			nestlevel;
+	char		buf[32];
+
+	if (LockTimeout > 0 && LockTimeout <= pg_kpart_deny_lock_timeout)
+		return -1;
+
+	nestlevel = NewGUCNestLevel();
+	snprintf(buf, sizeof(buf), "%d", pg_kpart_deny_lock_timeout);
+	(void) set_config_option("lock_timeout", buf,
+							 PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
+	return nestlevel;
 }
 
 /* ---- utility hook ------------------------------------------------------- */
@@ -1457,10 +1501,12 @@ pg_kpart_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 						QueryCompletion *qc)
 {
 	bool		save_pending = explain_only_pending;
+	int			guc_nestlevel = -1;
 
 	/* Never interfere with pg_upgrade restoring the schema. */
-	if (deny_creation_windows != NULL && !IsBinaryUpgrade)
-		check_partition_creation(pstmt->utilityStmt);
+	if (deny_creation_windows != NULL && !IsBinaryUpgrade &&
+		check_partition_creation(pstmt->utilityStmt))
+		guc_nestlevel = limit_lock_timeout();
 
 	/*
 	 * In planner mode, remember that the query about to be planned is only
@@ -1489,6 +1535,10 @@ pg_kpart_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		explain_only_pending = save_pending;
 	}
 	PG_END_TRY();
+
+	/* Restore lock_timeout changed by the soft mode. */
+	if (guc_nestlevel >= 0)
+		AtEOXact_GUC(true, guc_nestlevel);
 }
 
 /* ---- pg_kpart_check() --------------------------------------------------- */
@@ -1808,6 +1858,19 @@ _PG_init(void)
 							   check_deny_creation,
 							   assign_deny_creation,
 							   NULL);
+
+	DefineCustomIntVariable("pg_kpart.deny_partition_creation_lock_timeout",
+							"Soft mode for pg_kpart.deny_partition_creation: limit "
+							"lock waits instead of rejecting.",
+							"When greater than 0, a partition creation inside a "
+							"forbidden window is allowed with a NOTICE, and "
+							"lock_timeout is limited to this value for the "
+							"statement. 0 rejects the statement.",
+							&pg_kpart_deny_lock_timeout,
+							0, 0, INT_MAX,
+							context,
+							GUC_UNIT_MS,
+							NULL, NULL, NULL);
 
 #if PG_VERSION_NUM >= 150000
 	MarkGUCPrefixReserved("pg_kpart");
