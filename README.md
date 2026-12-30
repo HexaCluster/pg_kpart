@@ -344,6 +344,9 @@ SELECT * FROM pg_kpart_check('SELECT count(*) FROM measurement');
   ANALYZE` runs the query and is reported at `pg_kpart.message_level`. If
   `EXPLAIN` is used to validate queries, in a CI job for example, set
   `pg_kpart.explain_message_level = error`.
+* `COPY <partitioned table> TO`, available from PostgreSQL 19, reads all the
+  partitions and is reported in the same way. Use
+  `COPY (SELECT ... WHERE <partition key condition>) TO` instead.
 * In parallel queries the check is done by the leader only.
 * The check is a guardrail, not a hard barrier. `pg_kpart.enabled` and
   `pg_kpart.message_level` are `USERSET` GUCs, so any role can run

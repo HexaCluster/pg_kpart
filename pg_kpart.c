@@ -85,6 +85,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/rls.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/varlena.h"
@@ -1489,6 +1490,48 @@ is_explain_only(Node *parsetree)
 	return !analyze;
 }
 
+#if PG_VERSION_NUM >= 190000
+/*
+ * COPY <partitioned table> TO reads all the partitions without going through
+ * the planner or the executor startup. COPY (query) TO does go through them.
+ */
+static void
+check_copy_to(Node *parsetree)
+{
+	CopyStmt   *stmt = (CopyStmt *) parsetree;
+	KPartViolation v = {0};
+	List	   *leaves = NIL;
+
+	if (parsetree == NULL || !IsA(parsetree, CopyStmt) ||
+		stmt->is_from || stmt->relation == NULL)
+		return;
+
+	/* A missing table is reported by COPY itself. */
+	v.root = RangeVarGetRelid(stmt->relation, AccessShareLock, true);
+	if (!OidIsValid(v.root) ||
+		get_rel_relkind(v.root) != RELKIND_PARTITIONED_TABLE ||
+		!table_in_scope(v.root))
+		return;
+
+	/* Without any SELECT privilege, let COPY report the missing privilege. */
+	if (pg_class_aclcheck(v.root, GetUserId(), ACL_SELECT) != ACLCHECK_OK &&
+		pg_attribute_aclcheck_all(v.root, GetUserId(), ACL_SELECT,
+								  ACLMASK_ANY) != ACLCHECK_OK)
+		return;
+
+	/* With row-level security, COPY runs a query, which is checked. */
+	if (check_enable_rls(v.root, InvalidOid, true) == RLS_ENABLED)
+		return;
+
+	collect_leaf_partitions(v.root, pg_kpart_ignore_default,
+							&leaves, &v.default_skipped);
+	v.scanned = v.total = list_length(leaves);
+
+	if (v.total >= 2 && v.total >= pg_kpart_min_partitions)
+		kpart_report_violation(&v, kpart_elevel(false));
+}
+#endif
+
 static void
 pg_kpart_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 #if PG_VERSION_NUM >= 140000
@@ -1507,6 +1550,11 @@ pg_kpart_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	if (deny_creation_windows != NULL && !IsBinaryUpgrade &&
 		check_partition_creation(pstmt->utilityStmt))
 		guc_nestlevel = limit_lock_timeout();
+
+#if PG_VERSION_NUM >= 190000
+	if (kpart_check_wanted(pg_kpart_check_mode))
+		check_copy_to(pstmt->utilityStmt);
+#endif
 
 	/*
 	 * In planner mode, remember that the query about to be planned is only
