@@ -658,4 +658,70 @@ RESET pg_kpart.deny_partition_creation;
 CREATE TABLE tw_2027 PARTITION OF tw FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
 SELECT count(*) AS nparts FROM pg_inherits WHERE inhparent = 'tw'::regclass;
 DROP TABLE tw;
+
+-- ========================================================================
+-- COPY <partitioned table> TO, accepted by PostgreSQL from version 19. The
+-- function returns the expected result with the older versions.
+-- ========================================================================
+CREATE TABLE cp (k int, v int) PARTITION BY RANGE (k);
+CREATE TABLE cp_1 PARTITION OF cp FOR VALUES FROM (0) TO (10);
+CREATE TABLE cp_2 PARTITION OF cp FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k);
+CREATE TABLE cp_2a PARTITION OF cp_2 FOR VALUES FROM (10) TO (15);
+CREATE TABLE cp_2b PARTITION OF cp_2 FOR VALUES FROM (15) TO (20);
+CREATE TABLE cp_one (k int) PARTITION BY RANGE (k);
+CREATE TABLE cp_one_1 PARTITION OF cp_one FOR VALUES FROM (0) TO (10);
+CREATE FUNCTION kp_copy(target text, expected text) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF current_setting('server_version_num')::int < 190000 THEN
+    RETURN expected;
+  END IF;
+  EXECUTE format('COPY %s TO %L', target, '/dev/null');
+  RETURN 'accepted';
+EXCEPTION WHEN SQLSTATE 'FS001' OR insufficient_privilege THEN
+  RETURN SQLERRM;
+END $$;
+
+\echo 'CP1: whole table, with and without columns    -> EXPECT the error text'
+SELECT kp_copy('cp', 'query on partitioned table "cp" would scan all 3 partitions');
+SELECT kp_copy('cp (v)', 'query on partitioned table "cp" would scan all 3 partitions');
+\echo 'CP2: sub-partitioned table copied directly    -> EXPECT the error text'
+SELECT kp_copy('cp_2', 'query on partitioned table "cp_2" would scan all 2 partitions');
+\echo 'CP3: one partition, or a query with the key   -> EXPECT accepted'
+SELECT kp_copy('cp_1', 'accepted');
+SELECT kp_copy('cp_one', 'accepted');
+SELECT kp_copy('(SELECT * FROM cp WHERE k = 1)', 'accepted');
+\echo 'CP4: the settings apply                       -> EXPECT accepted'
+SET pg_kpart.min_partitions = 4;
+SELECT kp_copy('cp', 'accepted');
+SET pg_kpart.min_partitions = 2;
+SET pg_kpart.whitelisted = 'cp';
+SELECT kp_copy('cp', 'accepted');
+RESET pg_kpart.whitelisted;
+SET pg_kpart.enabled = off;
+SELECT kp_copy('cp', 'accepted');
+SET pg_kpart.enabled = on;
+\echo 'CP5: check_mode = planner                     -> EXPECT the error text'
+SET pg_kpart.check_mode = planner;
+SELECT kp_copy('cp', 'query on partitioned table "cp" would scan all 3 partitions');
+RESET pg_kpart.check_mode;
+\echo 'CP6: COPY FROM is not affected                -> EXPECT OK'
+COPY cp FROM stdin;
+1	1
+12	2
+\.
+\echo 'CP7: missing or column privilege              -> EXPECT permission denied, then the error text'
+CREATE ROLE kp_copy_user;
+GRANT pg_write_server_files TO kp_copy_user;
+SET ROLE kp_copy_user;
+SELECT kp_copy('cp', 'permission denied for table cp');
+RESET ROLE;
+GRANT SELECT (v) ON cp TO kp_copy_user;
+SET ROLE kp_copy_user;
+SELECT kp_copy('cp (v)', 'query on partitioned table "cp" would scan all 3 partitions');
+RESET ROLE;
+REVOKE ALL ON cp FROM kp_copy_user;
+DROP ROLE kp_copy_user;
+DROP FUNCTION kp_copy(text, text);
+DROP TABLE cp, cp_one;
 \set VERBOSITY default
